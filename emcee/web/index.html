@@ -1,0 +1,71 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Shine-on · Emcee</title>
+  <style>
+    :root { color-scheme: dark; --bg:#0b0a12; --card:#15131f; --line:#2a2638; --text:#f4f1ff; --muted:#a59fbd; --gold:#ffc857; --magenta:#ff4d8d; }
+    * { box-sizing: border-box; }
+    body { margin:0; min-height:100vh; display:grid; place-items:center; background:radial-gradient(1200px 600px at 20% 0%, #2a1840 0%, transparent 60%), var(--bg); color:var(--text); font:16px/1.5 -apple-system, BlinkMacSystemFont, "SF Pro Text", "Helvetica Neue", Arial, sans-serif; padding:24px 16px; }
+    main { width:min(720px, 100%); }
+    h1 { font-size:clamp(28px, 6vw, 44px); margin:0 0 4px; letter-spacing:-0.02em; }
+    h1 span { background:linear-gradient(90deg, var(--gold), var(--magenta)); -webkit-background-clip:text; background-clip:text; color:transparent; }
+    p.lead { color:var(--muted); margin:0 0 28px; }
+    .grid { display:grid; grid-template-columns:repeat(auto-fit, minmax(240px, 1fr)); gap:16px; }
+    a.card { display:block; padding:22px; border-radius:16px; background:var(--card); border:1px solid var(--line); color:inherit; text-decoration:none; transition:border-color .15s, transform .15s; }
+    a.card:hover { border-color:var(--gold); transform:translateY(-2px); }
+    a.card h2 { margin:0 0 6px; font-size:20px; }
+    a.card p { margin:0; color:var(--muted); font-size:14px; }
+    footer { margin-top:28px; color:var(--muted); font-size:13px; }
+    footer p { margin:0 0 8px; }
+    code { background:#1e1b2b; padding:1px 6px; border-radius:6px; }
+  </style>
+</head>
+<body>
+  <main>
+    <h1><span>Shine-on</span> · Emcee</h1>
+    <p class="lead">AI co-host control room. Open the console on this laptop and the stage display on the big screen.</p>
+    <div class="grid">
+      <a class="card" id="console-link" href="/console">
+        <h2>Operator console</h2>
+        <p>Feeds the mixer input to Emcee, plays Emcee's voice, and lets you steer it live.</p>
+      </a>
+      <a class="card" id="stage-link" href="/stage">
+        <h2>Stage display</h2>
+        <p>Full-screen Emcee visual with live captions for the audience.</p>
+      </a>
+    </div>
+    <footer>
+      <p id="locked-note" hidden>These pages are locked: they open only from their private links (ending in <code>#key=…</code>). To get them, run this in Terminal on the laptop: <code>cd ~/Desktop/Voice_Agent/emcee &amp;&amp; python3 scripts/deploy_cloud.py --links</code>. Open each link once per browser; it remembers its key.</p>
+      <p>Running Emcee on the laptop instead: <code>cd ~/Desktop/Voice_Agent/emcee &amp;&amp; python3 run_show.py --fresh --open</code>.</p>
+    </footer>
+  </main>
+  <script>
+    // A ?key=… (hosted / LAN mode) is remembered by this browser for both pages and removed from
+    // the address bar (same as web/js/common.js); ?room=… is carried to both pages.
+    // (#key=… is preferred: a fragment is never sent to the server.) This is only a fallback
+    // slot: each page keeps a key the server accepted in its own slot, which wins over this one.
+    const q = new URLSearchParams(location.search);
+    const h = new URLSearchParams(location.hash.slice(1));
+    const key = h.has('key') ? h.get('key') : q.get('key');
+    if (key !== null) {
+      try {
+        if (key) localStorage.setItem('emcee.key', key);
+        else localStorage.removeItem('emcee.key');
+      } catch {}
+      q.delete('key');
+      history.replaceState(null, '', location.pathname + (q.toString() ? `?${q}` : ''));
+    }
+    const room = q.get('room') ? `?${new URLSearchParams({ room: q.get('room') })}` : '';
+    document.getElementById('console-link').href += room;
+    document.getElementById('stage-link').href += room;
+    // Locked pages (no EMCEE_OPEN_ACCESS=1) refuse a browser without a key: say where links come from.
+    fetch('/api/config', { headers: { 'Content-Type': 'application/json' } })
+      .then((res) => {
+        document.getElementById('locked-note').hidden = res.status !== 403;
+      })
+      .catch(() => {});
+  </script>
+</body>
+</html>

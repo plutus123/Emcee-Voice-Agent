@@ -1,0 +1,6 @@
+# Emcee — AI co-host voice agent (Python 3.10+, tested on 3.12 / Apple Silicon)
+livekit-agents[openai,silero]==1.9.0        # agent framework, OpenAI STT/LLM/TTS, Silero VAD, local turn detector
+livekit-plugins-elevenlabs==1.9.0           # Emcee's voice: ElevenLabs (ELEVEN_API_KEY)
+livekit-plugins-noise-cancellation==0.3.3   # Krisp voice isolation (LiveKit Cloud)
+python-dotenv>=1.0
+PyYAML>=6.0

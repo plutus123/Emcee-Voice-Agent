@@ -1,0 +1,20 @@
+# Secrets — never commit real keys
+.env
+.env.*
+!.env.example
+
+# Python
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# Logs / runtime
+logs/
+*.log
+.DS_Store
+node_modules/
+.vercel/
+.vercel
+# This laptop's LiveKit Cloud agent (project subdomain + agent ID); a new checkout creates its own
+livekit.toml

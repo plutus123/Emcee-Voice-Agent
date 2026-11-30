@@ -1,0 +1,14 @@
+{
+  "name": "shineon-emcee",
+  "private": true,
+  "type": "module",
+  "description": "Shine-on Emcee on Vercel: operator console, stage display and the LiveKit token API (api/). The voice agent itself runs on LiveKit Cloud.",
+  "scripts": {
+    "test": "node --test tests/api.test.mjs"
+  },
+  "dependencies": {
+    "@livekit/protocol": "1.54.1",
+    "livekit-server-sdk": "2.20.1",
+    "yaml": "2.9.1"
+  }
+}

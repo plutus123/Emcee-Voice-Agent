@@ -1,0 +1,9 @@
+# Upload ONLY the web app to Vercel (allowlist). Everything else stays on this machine:
+# .env.local (keys), the agent code (it runs on LiveKit Cloud), logs, the virtualenv.
+/*
+!/api
+!/web
+!/event.yaml
+!/package.json
+!/package-lock.json
+!/vercel.json

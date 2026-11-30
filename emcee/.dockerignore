@@ -1,0 +1,34 @@
+# The agent image only needs agent.py, cohost/, event.yaml and the requirement files.
+# Secrets never go in: LiveKit Cloud injects its own credentials; OPENAI_API_KEY and ELEVEN_API_KEY are agent secrets.
+**/.env
+**/.env.*
+.vercel/
+
+# local-only
+**/.venv/
+**/venv/
+**/__pycache__/
+**/*.py[cod]
+**/.pytest_cache/
+**/.DS_Store
+logs/
+KMS/
+*.log
+
+# the web app (deployed to Vercel, not part of the agent)
+web/
+api/
+node_modules/
+package.json
+package-lock.json
+vercel.json
+.vercelignore
+
+# dev tools and docs
+tests/
+scripts/
+pytest.ini
+requirements-dev.txt
+README.md
+.git
+.gitignore

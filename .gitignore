@@ -1,0 +1,5 @@
+# Claude app session worktrees
+.claude/
+.DS_Store
+# Voice samples used to choose the voice (binary, kept local)
+voice-samples/

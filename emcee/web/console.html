@@ -1,0 +1,151 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Emcee Console · Shine-on</title>
+  <link rel="stylesheet" href="/static/css/console.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand"><span class="brand-mark">Shine-on</span> <span class="brand-sub">Emcee console</span></div>
+    <div class="pills">
+      <span class="pill" id="pill-conn" data-state="offline">Disconnected</span>
+      <span class="pill" id="pill-agent" data-state="offline">Emcee offline</span>
+      <span class="pill subtle" id="pill-latency" title="Host stops talking → Emcee starts speaking">Latency –</span>
+      <span class="pill subtle" id="pill-room">room –</span>
+    </div>
+  </header>
+
+  <div class="banner" id="banner" role="alert" hidden></div>
+
+  <dialog id="takeover-dialog" class="dialog" aria-labelledby="takeover-title">
+    <form method="dialog">
+      <h2 id="takeover-title">Another console is running this show. Take it over?</h2>
+      <p>Taking over disconnects that console, and its mixer input with it.</p>
+      <div class="row">
+        <button value="no" class="btn" autofocus>No, leave it running</button>
+        <button value="yes" class="btn danger">Yes, take it over</button>
+      </div>
+    </form>
+  </dialog>
+
+  <main class="layout">
+    <!-- ───────────── Audio ───────────── -->
+    <section class="col">
+      <div class="card">
+        <h2>Mic bridge <small>mixer → Emcee</small></h2>
+        <div class="row">
+          <button id="btn-connect" class="btn primary wide">Connect</button>
+        </div>
+        <label class="field">Input (mixer feed)
+          <select id="sel-input"><option value="">Default microphone</option></select>
+        </label>
+        <div class="meter" aria-label="Host input level"><div class="meter-fill" id="meter-host"></div></div>
+        <div class="toggles">
+          <label class="toggle"><input type="checkbox" id="chk-aec" checked /> Echo cancellation</label>
+          <label class="toggle"><input type="checkbox" id="chk-ns" /> Noise suppression</label>
+          <label class="toggle"><input type="checkbox" id="chk-agc" /> Auto gain</label>
+        </div>
+        <button id="btn-ears" class="btn ears wide" data-on="true" disabled>Emcee is listening · click to mute</button>
+        <p class="hint">Mute while music is playing so lyrics don't end up in Emcee's memory.</p>
+      </div>
+
+      <div class="card">
+        <h2>Emcee's voice <small>→ mixer / PA</small></h2>
+        <label class="toggle"><input type="checkbox" id="chk-play" checked /> Play Emcee on this laptop</label>
+        <label class="field">Output device
+          <select id="sel-output"><option value="">System default</option></select>
+        </label>
+        <label class="field">Volume <input type="range" id="rng-volume" min="0" max="1" step="0.01" value="1" /></label>
+        <div class="meter" aria-label="Emcee output level"><div class="meter-fill emcee" id="meter-agent"></div></div>
+        <button id="btn-unlock-audio" class="btn wide" hidden>Click to enable audio playback</button>
+      </div>
+
+      <div class="card">
+        <h2>System</h2>
+        <div class="row wrap">
+          <button id="btn-summon" class="btn">Summon Emcee</button>
+          <button id="btn-reload" class="btn">Reload show notes</button>
+          <button id="btn-save-log" class="btn" title="Download the transcript this console has seen">Save transcript</button>
+          <button id="btn-new-show" class="btn danger" title="Forget the rehearsal: conversation, mode and now-on-stage notes">New show</button>
+          <button id="btn-clear" class="btn danger">Clear memory</button>
+        </div>
+        <p class="hint" id="system-msg"></p>
+      </div>
+    </section>
+
+    <!-- ───────────── Live control ───────────── -->
+    <section class="col">
+      <div class="card">
+        <h2>When should Emcee talk?</h2>
+        <div class="segmented" id="mode" role="radiogroup">
+          <button data-mode="addressed" role="radio" aria-checked="true">Addressed<small>when named · follow-ups</small></button>
+          <button data-mode="always" role="radio" aria-checked="false">Always<small>every host line</small></button>
+          <button data-mode="manual" role="radio" aria-checked="false">Manual<small>only when you cue</small></button>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="big-actions">
+          <button id="btn-respond" class="btn primary big" disabled>Respond now <kbd>R</kbd></button>
+          <button id="btn-stop" class="btn danger big" disabled>Stop talking <kbd>Esc</kbd></button>
+        </div>
+      </div>
+
+      <div class="card">
+        <h2>Make Emcee say…</h2>
+        <textarea id="txt-say" rows="3" placeholder="e.g. Thank you to our sponsors for making tonight possible!"></textarea>
+        <div class="row">
+          <button id="btn-say-exact" class="btn" disabled>Say exactly</button>
+          <button id="btn-say-own" class="btn" disabled>Say in own words</button>
+        </div>
+      </div>
+
+      <div class="card">
+        <h2>Quick cues</h2>
+        <div class="cues" id="cues">
+          <button class="btn" data-cue="intro" disabled>Introduce yourself</button>
+          <button class="btn" data-cue="welcome" disabled>Welcome audience</button>
+          <button class="btn" data-cue="hype_next" disabled>Hype next act</button>
+          <button class="btn" data-cue="applause" disabled>Applause!</button>
+          <button class="btn" data-cue="thank_performer" disabled>Thank performer</button>
+          <button class="btn" data-cue="intermission" disabled>Intermission</button>
+          <button class="btn" data-cue="back_from_break" disabled>Back from break</button>
+          <button class="btn" data-cue="closing" disabled>Closing</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- ───────────── Show ───────────── -->
+    <section class="col">
+      <div class="card">
+        <h2>On stage</h2>
+        <div class="two">
+          <label class="field">Now on stage <input id="in-now" list="lineup-names" placeholder="Performer name" /></label>
+          <label class="field">Up next <input id="in-next" list="lineup-names" placeholder="Next performer" /></label>
+        </div>
+        <label class="field">Segment <input id="in-segment" placeholder="e.g. Dance round" /></label>
+        <label class="field">Notes for Emcee <input id="in-notes" placeholder="e.g. It's the performer's birthday" /></label>
+        <datalist id="lineup-names"></datalist>
+        <div class="row">
+          <button id="btn-show" class="btn primary" disabled>Update Emcee</button>
+          <span class="hint" id="show-msg"></span>
+        </div>
+        <ol class="lineup" id="lineup"></ol>
+      </div>
+
+      <div class="card grow">
+        <h2>Live transcript</h2>
+        <div class="feed" id="feed" aria-live="polite"></div>
+        <div class="interim" id="interim"></div>
+      </div>
+    </section>
+  </main>
+
+  <div class="toast" id="toast" role="status"></div>
+
+  <script src="/static/vendor/livekit-client-2.25.0.umd.js"></script>
+  <script type="module" src="/static/js/console.js"></script>
+</body>
+</html>
