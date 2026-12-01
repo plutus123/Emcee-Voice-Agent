@@ -19,10 +19,16 @@ handle open (which would mute speech-to-text while nobody is talking).
                                                      spoken with say() only on YES
     otherwise                                     -> remembered, Emcee stays quiet
 
-Respond now, pressed while the host's last words are still on their way (still talking, or the
-final transcript not in yet): that turn is committed first (session.commit_user_turn), comes
-through this same hook, and is answered whatever the gate says. Answering at once would answer
-the line before it, and LiveKit drops a line that lands while an uninterruptible reply plays.
+Respond now (operator) waits for the host's line when one is still on its way, and answers that
+line whatever the gate says: it comes through this same hook. Answering at once would answer the
+line before it, and LiveKit drops a host line that completes while one of Emcee's (uninterruptible)
+lines is current. So it waits while the host is still talking (sound with words), while LiveKit
+holds words it has not handed over, and briefly after a sound that may still turn into words; it
+never ends the host's turn itself while they talk, so the whole line arrives once. With nothing on
+its way it answers at once. While Emcee is already answering the newest line, a press does nothing;
+while Emcee speaks any other line, the answer is queued behind it at once (a host line that lands
+meanwhile is lost either way). After RESPOND_NOW_MAX_WAIT_S of talking it stops waiting and answers
+what it has heard.
 
 The operator console talks to this module over one RPC method (``emcee.command``) and receives a
 live feed (host lines with Emcee's decision, Emcee lines, notices) on the ``emcee.events`` text
@@ -86,9 +92,18 @@ UTTERANCE_GAP_S = 1.2  # speech segments closer than this belong to one utteranc
 NAME_ONLY_HOLD_S = 1.2  # "Emcee?" and then silence: answer after this long
 SETTLE_MARGIN_S = 0.6  # once the host carried on: quiet for max-endpointing + this before answering
 CARRY_MAX_AGE_S = 30.0
-# Respond now while the host's words are still being transcribed: the longest wait for their final
-# transcript (seen live: 0.3-0.7 s after the press) before answering what is there.
-COMMIT_TRANSCRIPT_S = 1.2
+# Respond now (see _respond_after_host_line). Measured on 1 Dec with LiveKit Inference's Deepgram
+# nova-3 and Emcee's VAD (16 synthetic host lines): the first words arrived 0.8-1.3 s after the host
+# started talking, and while they talked, words came at most 1.3 s apart.
+FIRST_WORDS_S = 1.5  # a sound with no words for this long is not the host talking (applause, music)
+RECENT_WORDS_S = 2.0  # no words for this long: the host has stopped, even if the sound goes on
+WORDS_AFTER_SPEECH_S = 2.0  # a speech-to-text that writes only once the host stops: its words are in by then
+RESPOND_NOW_MAX_WAIT_S = 8.0  # the longest Respond now waits for the host to finish their line
+# A pause long enough for the speech detector (0.4 s) can make LiveKit end the turn mid-line
+# ("Yeah. Hi, Emcee. <pause> Like, are you excited?"): Respond now gives the host this long after
+# their last word to carry on before it answers (speaking resumes 0.1 s into the next word).
+RESUME_GRACE_S = 0.7
+END_TURN_TRANSCRIPT_S = 0.5  # ending the host's turn ourselves: the longest wait for a final still on its way
 HEARTBEAT_S = 240.0  # re-save state while alive, so a restart mid-show is always "recent"
 RPC_MAX_BYTES = 14_000  # LiveKit RPC payload limit is 15 KiB
 ROOM_SAVE_INTERVAL_S = 8.0  # the room copy of the memory is refreshed at most this often
@@ -110,6 +125,22 @@ def _chunk_text(chunk: Any) -> str | None:
     if isinstance(chunk, llm.ChatChunk) and chunk.delta is not None and chunk.delta.content:
         return chunk.delta.content
     return None
+
+
+def livekit_turn(session: Any) -> tuple[str, str, bool] | None:
+    """LiveKit's own view of the host's turn: (final, interim, handing_over). The words it has
+    transcribed but not ended a turn with yet (livekit-agents 1.9 keeps them in its
+    AudioRecognition and clears them when it ends the turn), and whether a turn it just ended is
+    still on its way to on_host_turn (it clears the words before the hook runs). None if this can't
+    be read (session not running, or another LiveKit version: tests/test_respond_now.py pins it)."""
+    activity = getattr(session, "_activity", None)
+    recognition = getattr(activity, "_audio_recognition", None)
+    final = getattr(recognition, "_audio_transcript", None)
+    interim = getattr(recognition, "_audio_interim_transcript", None)
+    if not isinstance(final, str) or not isinstance(interim, str):
+        return None
+    handover = getattr(activity, "_user_turn_completed_atask", None)
+    return final.strip(), interim.strip(), isinstance(handover, asyncio.Future) and not handover.done()
 
 
 def _has_operator_cue(ctx: llm.ChatContext) -> bool:
@@ -218,12 +249,13 @@ class _Carry:
 
 @dataclass
 class _RespondNow:
-    """Respond now, pressed while the host's last line was still on its way (see on_host_turn)."""
+    """Respond now, pressed while the host's line was still on its way (see on_host_turn)."""
 
     instructions: str
     pressed_at: float  # time.time()
-    arrived: asyncio.Future[None]  # set by on_host_turn when that line (or Emcee's own echo) lands
+    arrived: asyncio.Future[None]  # set by on_host_turn when that line is answered (or was Emcee's echo)
     task: asyncio.Task[Any] | None = None
+    capped: bool = False  # stopped waiting (RESPOND_NOW_MAX_WAIT_S): answer whatever LiveKit hands over
 
 
 class EmceeShow:
@@ -288,6 +320,9 @@ class EmceeShow:
         self._carry_task: asyncio.Task[Any] | None = None
         self._followup_task: asyncio.Task[Any] | None = None
         self._respond_now: _RespondNow | None = None
+        self._answer: Any = None  # SpeechHandle of Emcee's answer to a host line (Respond now's "already answering")
+        self._answer_turn_at = 0.0  # _last_turn_at when that answer started
+        self._answer_starting = False  # on_host_turn is starting a Respond-now answer (awaiting memory)
 
         self._closing = False
         self._restart_times: deque[float] = deque(maxlen=20)
@@ -365,7 +400,7 @@ class EmceeShow:
         restored = f", remembering {len(self._initial_history)} earlier lines" if self._initial_history else ""
         self._notice(f"{self.event.cohost_name} is live in room {room.name} (mode: {self.mode.value}{restored})")
         if self.settings.greet_on_start and not self._initial_history:
-            self._reply(None, OPERATOR + CUES["intro"])
+            self._reply(None, OPERATOR + CUES["intro"], answer=False)
 
     async def _start_session(self, chat_ctx: llm.ChatContext | None) -> None:
         s = self.settings
@@ -407,6 +442,8 @@ class EmceeShow:
         self.agent = EmceeAgent(self, instructions=build_instructions(self.event, self.show), chat_ctx=chat_ctx)
         self.session = session
         self._speaking_since = None
+        self._user_speaking = False  # the new session's speech detector starts from silence
+        self._answer = None
         await session.start(agent=self.agent, room=self.ctx.room, room_options=room_options(s))
 
     async def _restart_session(self) -> None:
@@ -504,20 +541,36 @@ class EmceeShow:
             decision = GateDecision(Verdict.REPLY, "named (continued)")
 
         respond = self._respond_now
-        if respond is not None and not respond.arrived.done():
-            respond.arrived.set_result(None)
         if decision.verdict is Verdict.ECHO:
             self._report(msg.id, text, "echo", decision.reason)
-            raise StopResponse()  # Emcee's own voice: forget it entirely (Respond now answers anyway)
+            if respond is not None and not respond.arrived.done():
+                respond.arrived.set_result(None)  # nothing more to wait for: Respond now answers at once
+            raise StopResponse()  # Emcee's own voice: forget it entirely
 
+        if respond is not None and not respond.capped:
+            await self._resume_grace(stopped)
+            if self._respond_now is not respond:
+                respond = None  # cancelled meanwhile (Stop, a reset, an operator line): the gate decides
         if respond is not None:
             # The operator pressed Respond now while this line was still on its way: answer it,
             # whatever the gate thinks (the operator decided), and remember it like any line.
-            self._respond_now = None
-            await self._remember(agent, msg)
-            self._last_user_metrics = metrics
-            self._report(msg.id, text, "reply", "operator: Respond now")
-            self._reply(respond.pressed_at, respond.instructions)
+            if not respond.capped and (self._still_talking(stopped) or self._livekit_has_words()):
+                # LiveKit ended the turn mid-line (the rest is still being said, or LiveKit already
+                # holds its words): keep this part; the next turn joins it, answered once, whole.
+                self._hold(text, name_only=False)
+                self._report(msg.id, text, "hold", "operator: Respond now · waiting for the rest")
+                raise StopResponse()
+            self._respond_now = None  # claimed: the wait's own fallback answer does not run
+            self._answer_starting = True  # a press meanwhile is "already answering"
+            try:
+                await self._remember(agent, msg)
+                self._last_user_metrics = metrics
+                self._report(msg.id, text, "reply", "operator: Respond now")
+                self._respond_now_answers(respond, "cap" if respond.capped else "line")
+            finally:
+                self._answer_starting = False
+                if not respond.arrived.done():
+                    respond.arrived.set_result(None)
             raise StopResponse()
 
         if decision.verdict is Verdict.REPLY:
@@ -545,6 +598,13 @@ class EmceeShow:
         else:
             self._report(msg.id, text, decision.verdict.value, decision.reason)
         raise StopResponse()
+
+    async def _resume_grace(self, stopped: float | None) -> None:
+        """LiveKit may end a turn at a pause in the line: give the host until RESUME_GRACE_S after
+        their last word to carry on (then on_host_turn holds this part for the rest)."""
+        end = (stopped or self._last_user_activity or time.time()) + RESUME_GRACE_S
+        while not self._user_speaking and time.time() < end:
+            await asyncio.sleep(0.05)
 
     def _timing(self, started: float | None) -> tuple[bool, float | None]:
         """(did the host start talking while Emcee's voice could still be in the mic?, seconds since Emcee spoke)"""
@@ -595,19 +655,26 @@ class EmceeShow:
         await agent.update_chat_ctx(ctx)
         self._schedule_save()
 
-    def _reply(self, clock_from: float | None, instructions: str | None = None) -> None:
-        """Start Emcee's answer (outside LiveKit's user-turn pipeline; see module docstring)."""
+    def _reply(self, clock_from: float | None, instructions: str | None = None, *, answer: bool = True) -> None:
+        """Start Emcee's answer (outside LiveKit's user-turn pipeline; see module docstring).
+        answer=False: an operator cue or Say, not an answer to the host (see _answering_newest_line)."""
         session = self.session
         if session is None or self._closing:
             return
         self._reply_clock = clock_from or time.time()
         try:
             if instructions:
-                session.generate_reply(instructions=instructions)
+                handle = session.generate_reply(instructions=instructions)
             else:
-                session.generate_reply()
+                handle = session.generate_reply()
         except RuntimeError as e:  # session closing / restarting
             logger.warning("could not start a reply: %s", e)
+            return
+        if answer:
+            self._track_answer(handle)
+
+    def _track_answer(self, handle: Any) -> None:
+        self._answer, self._answer_turn_at = handle, self._last_turn_at
 
     def _report(self, msg_id: str | None, text: str, verdict: str, reason: str) -> None:
         logger.info("host [%s · %s] %s", verdict, reason, text)
@@ -639,7 +706,7 @@ class EmceeShow:
             carry = self._carry
             if carry is None:
                 return
-            if self._user_speaking:
+            if self._user_speaking or self._respond_now is not None:  # (Respond now answers it)
                 continue
             now = time.time()
             if carry.name_only and self._last_speech_start <= carry.held_at:
@@ -701,7 +768,7 @@ class EmceeShow:
                 self._reply(stopped_at)
                 return
             self._reply_clock = stopped_at
-            self.session.say(self._drafted(first, queue, draft))
+            self._track_answer(self.session.say(self._drafted(first, queue, draft)))
             handed_over = True
         finally:
             if not handed_over and not draft.done():
@@ -795,11 +862,14 @@ class EmceeShow:
     def _on_transcribed(self, ev: Any) -> None:
         if (ev.transcript or "").strip():
             now = time.time()
+            first = max(self._last_final_at, self._last_interim_at) < self._last_speech_start
             self._last_user_activity = now
             if ev.is_final:
                 self._last_final_at = now
             else:
                 self._last_interim_at = now
+            if first and self._respond_now is not None and self._user_speaking:
+                logger.info("Respond now: first words %.2f s after the host started", now - self._last_speech_start)
 
     def _on_item(self, ev: Any) -> None:
         item = ev.item
@@ -832,6 +902,7 @@ class EmceeShow:
         self._schedule_save()
 
     def _on_close(self, ev: Any) -> None:
+        self._cancel_respond_now()  # its answer would go to a closed session
         reason = getattr(ev.reason, "value", ev.reason)
         logger.warning("agent session closed: %s %s", reason, ev.error or "")
         if self._closing:
@@ -961,8 +1032,10 @@ class EmceeShow:
         return self.session
 
     async def _operator_speaks(self) -> AgentSession:
-        """Before an operator-triggered line: drop pending decisions, keep any held host line."""
+        """Before an operator-triggered line: drop pending decisions (a waiting Respond now too:
+        the operator took over), keep any held host line."""
         session = self._require_session()
+        self._cancel_respond_now()
         self._cancel_followup()
         await self._flush_carry("held line, operator took over")
         return session
@@ -1001,7 +1074,9 @@ class EmceeShow:
         return {"mode": self.mode.value}
 
     async def _cmd_respond_now(self, cmd: dict[str, Any]) -> dict[str, Any]:
-        session = await self._operator_speaks()
+        """Answer the host now. The console shows the returned status: answering, queued (after
+        Emcee's current line), waiting (for the host's line still on its way) or already_answering."""
+        self._require_session()
         hint = str(cmd.get("hint") or "").strip()[:400]
         instructions = (
             OPERATOR + "The host is waiting for your reaction. Respond right now to the host's most "
@@ -1012,50 +1087,150 @@ class EmceeShow:
         waiting = self._respond_now
         if waiting is not None:
             waiting.instructions = instructions  # pressed again while waiting: one answer, latest angle
-            return {}
-        if not self._host_line_pending():
+            return {"status": "waiting"}
+        if self._answering_newest_line():
+            return {"status": "already_answering"}  # a second answer would be to the same line
+        session = await self._operator_speaks()
+        if self._emcee_busy():
+            # The answer follows Emcee's current line. A host line that completes meanwhile is
+            # dropped by LiveKit anyway, so waiting for it would only delay the answer.
             self._reply(None, instructions)
-            return {}
-        waiting = _RespondNow(instructions, time.time(), asyncio.get_running_loop().create_future())
+            return {"status": "queued"}
+        now = time.time()
+        state = self._host_line_state(now)
+        if not state:
+            self._reply(None, instructions)
+            return {"status": "answering"}
+        waiting = _RespondNow(instructions, now, asyncio.get_running_loop().create_future())
         self._respond_now = waiting
+        logger.info("Respond now: waiting for the host's line (%s)", state)
         waiting.task = self._spawn(self._respond_after_host_line(session, waiting))
-        return {}
+        return {"status": "waiting"}
 
-    def _host_line_pending(self) -> bool:
-        """Host words LiveKit has not handed over yet: the host is talking, speech-to-text is still
-        working on words, or a final transcript is waiting out the end-of-turn delay."""
-        if self._user_speaking:
+    def _answering_newest_line(self) -> bool:
+        """Emcee is already answering the newest host line LiveKit handed over: a reply to it is
+        being written or spoken (the gate's, a held line's, a follow-up's or an earlier Respond now)."""
+        if self._answer_starting:
             return True
-        newest = max(self._last_final_at, self._last_interim_at)
-        # (recent only: words LiveKit dropped while Emcee spoke never arrive as a turn)
-        return newest > self._last_turn_at and time.time() - newest < self.settings.max_endpointing_s + 1.0
+        answer = self._answer
+        return answer is not None and not answer.done() and self._answer_turn_at >= self._last_turn_at
+
+    def _emcee_busy(self) -> bool:
+        """One of Emcee's lines is being written or spoken: LiveKit drops a host line that ends now."""
+        session = self.session
+        return self._speaking_since is not None or (session is not None and session.current_speech is not None)
+
+    def _host_line_state(self, now: float) -> str:
+        """Is a host line still on its way? "talking": a sound that has words (or is too young to
+        have them yet); "held": LiveKit holds words and will hand them over; "stuck": it holds words
+        but won't hand them over by itself (a sound with no words keeps its speech detector busy, or
+        the final transcript never came); "sound": a sound since the last line that speech-to-text
+        may still turn into words; "": nothing is coming."""
+        words_at = max(self._last_final_at, self._last_interim_at)
+        start = self._last_speech_start
+        if self._user_speaking and (
+            now - start < FIRST_WORDS_S or (words_at >= start and now - words_at < RECENT_WORDS_S)
+        ):
+            return "talking"
+        turn = livekit_turn(self.session)
+        if turn is None:  # can't look inside LiveKit: recent words since the last line it handed over
+            if words_at > self._last_turn_at and now - words_at < self.settings.max_endpointing_s + 1.0:
+                return "held"
+        else:
+            final, interim, handing_over = turn
+            if handing_over:
+                return "held"
+            if final:
+                quiet = now - self._last_user_activity > self.settings.max_endpointing_s + 0.5
+                return "stuck" if self._user_speaking or quiet else "held"
+            # (an interim without its final: Deepgram finalises within about a second; a very old
+            # one is left from a final that came back empty, and is no line)
+            if interim and now - words_at < RESPOND_NOW_MAX_WAIT_S:
+                return "held" if now - words_at < RECENT_WORDS_S else "stuck"
+        if start > self._last_turn_at and words_at < start:  # a sound since the last line, no words yet
+            if now - start < FIRST_WORDS_S:
+                return "sound"
+            if self.stt is not None and self.stt.words_after_speech() and (
+                self._user_speaking or now - self._last_user_activity < WORDS_AFTER_SPEECH_S
+            ):
+                return "sound"  # this speech-to-text writes only once the host has stopped
+        return ""
+
+    def _livekit_has_words(self) -> bool:
+        turn = livekit_turn(self.session)
+        if turn is None:
+            return max(self._last_final_at, self._last_interim_at) > self._last_turn_at
+        return bool(turn[0] or turn[1])
 
     async def _respond_after_host_line(self, session: AgentSession, waiting: _RespondNow) -> None:
-        """Respond now while the host's last words are still on their way: commit that turn first,
-        so it reaches on_host_turn (memory, console feed) and the answer is to it. Answering at
-        once would answer the line before, and LiveKit drops a line that lands while Emcee's
-        uninterruptible reply plays (seen live: the final transcript came 0.3-0.7 s after the
-        press, three times)."""
+        """Wait for the host's line; on_host_turn answers it when LiveKit hands it over.
+
+        LiveKit hands a line over once its turn detector says the host is done (0.3-1.5 s after
+        their last word); a new sound cancels that check, and a line that completes while one of
+        Emcee's lines is current is dropped. So the answer must not start while words are still on
+        their way, and the turn is never ended here while the host talks (that would cut the line
+        in two). Only when LiveKit holds words but does not hand them over (a sound with no words
+        keeps its speech detector busy, or the final transcript never came) is the turn ended here.
+        After RESPOND_NOW_MAX_WAIT_S it stops waiting and answers what was heard."""
+        why = "no line"
         try:
-            try:
-                transcript = await asyncio.wait_for(
-                    session.commit_user_turn(
-                        transcript_timeout=COMMIT_TRANSCRIPT_S, stt_flush_duration=COMMIT_TRANSCRIPT_S
-                    ),
-                    timeout=COMMIT_TRANSCRIPT_S + 0.5,
-                )
-            except (asyncio.TimeoutError, RuntimeError) as e:
-                logger.warning("Respond now: could not commit the host's turn (%s); answering at once", e)
-                transcript = ""
-            if transcript.strip() and not waiting.arrived.done():
-                # LiveKit's end-of-turn check hands the line to on_host_turn, at most max-endpointing
-                # after the host's last word (the turn detector may expect them to go on).
-                with contextlib.suppress(asyncio.TimeoutError):
-                    await asyncio.wait_for(asyncio.shield(waiting.arrived), self.settings.max_endpointing_s + 0.5)
+            give_up = waiting.pressed_at + RESPOND_NOW_MAX_WAIT_S
+            settle = self.settings.max_endpointing_s + 0.5
+            ended_at = 0.0
+            while not waiting.arrived.done() and self.session is session and not self._closing:
+                now = time.time()
+                state = self._host_line_state(now)
+                if not state:
+                    break
+                if now >= give_up:
+                    why = "cap"
+                    waiting.capped = True
+                    logger.warning("Respond now: host line still %s after %.0f s; answering what was heard",
+                                   state, RESPOND_NOW_MAX_WAIT_S)
+                    ending = self._livekit_has_words()
+                    if ending:
+                        await self._end_host_turn(session)
+                    if ending or state in ("held", "stuck"):  # a line is (being) handed over: answer it
+                        with contextlib.suppress(asyncio.TimeoutError):
+                            await asyncio.wait_for(asyncio.shield(waiting.arrived), settle)
+                    break
+                if state == "stuck" and now - ended_at > settle:
+                    ended_at = now
+                    await self._end_host_turn(session)
+                    continue
+                await asyncio.wait({waiting.arrived}, timeout=0.1)
         finally:
-            if self._respond_now is waiting:  # no new line came (or only Emcee's own voice)
+            if self._respond_now is waiting:  # not answered by on_host_turn
                 self._respond_now = None
-                self._reply(waiting.pressed_at, waiting.instructions)
+                self._answer_starting = True
+                try:
+                    text = self._take_carry()  # the part of the line held for its rest, which never came
+                    if text and self.agent is not None and not self._closing:
+                        await self._remember_text(text)
+                        self._report(None, text, "reply", "operator: Respond now")
+                        why = "line" if why == "no line" else why
+                    self._respond_now_answers(waiting, why)
+                finally:
+                    self._answer_starting = False
+
+    async def _end_host_turn(self, session: AgentSession) -> None:
+        """Make LiveKit end the host's turn now (the newest interim counts as said); it hands the
+        line over through on_host_turn after its usual end-of-turn delay."""
+        wait = END_TURN_TRANSCRIPT_S
+        try:
+            await asyncio.wait_for(
+                session.commit_user_turn(transcript_timeout=wait, stt_flush_duration=wait), timeout=wait + 0.5
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:  # noqa: BLE001
+            logger.warning("Respond now: could not end the host's turn (%s)", e or type(e).__name__)
+
+    def _respond_now_answers(self, waiting: _RespondNow, why: str) -> None:
+        waited = time.time() - waiting.pressed_at
+        logger.info("Respond now: answering %.2f s after the press (%s)", waited, why)
+        self._emit({"type": "respond_now", "status": "answering", "why": why, "waited_s": round(waited, 2)}, keep=False)
+        self._reply(waiting.pressed_at, waiting.instructions)
 
     def _cancel_respond_now(self) -> None:
         waiting, self._respond_now = self._respond_now, None
@@ -1075,6 +1250,7 @@ class EmceeShow:
                 None,
                 OPERATOR + "Say the following to the audience in your own words, as one or two lively "
                 f"spoken sentences: {text}",
+                answer=False,
             )
         return {}
 
@@ -1084,7 +1260,7 @@ class EmceeShow:
         if instructions is None:
             raise rtc.RpcError(2002, f"unknown cue: {cue}")
         await self._operator_speaks()
-        self._reply(None, OPERATOR + instructions)
+        self._reply(None, OPERATOR + instructions, answer=False)
         return {}
 
     async def _cmd_stop(self, cmd: dict[str, Any]) -> dict[str, Any]:
@@ -1141,6 +1317,7 @@ class EmceeShow:
         self.gate.echo.clear()
         self._last_agent_line = ""
         self._initial_history = []
+        self.feed.clear()  # a console opened from now on no longer gets the earlier lines
         await self._save_everywhere_now()
         self._notice("Memory cleared: Emcee has forgotten the conversation so far (show notes kept)")
         return {}
@@ -1163,6 +1340,7 @@ class EmceeShow:
         self.gate.echo.clear()
         self._last_agent_line = ""
         self._initial_history = []
+        self.feed.clear()  # a console opened from now on no longer gets the rehearsal's lines
         await self._refresh_brain()
         await self._save_everywhere_now()  # a restart now must not bring the rehearsal back
         self._notice(f"New show: {self.event.cohost_name}'s memory, mode ({self.mode.value}) and show notes were reset")
@@ -1191,9 +1369,11 @@ class EmceeShow:
         except Exception as e:  # noqa: BLE001
             logger.warning("could not publish attributes: %s", e)
 
-    def _emit(self, evt: dict[str, Any]) -> None:
+    def _emit(self, evt: dict[str, Any], *, keep: bool = True) -> None:
+        """Send an event to the operator pages; keep=False: a passing status, not a feed line."""
         evt.setdefault("ts", time.time())
-        self.feed.append(evt)
+        if keep:
+            self.feed.append(evt)
         operators = [
             p.identity
             for p in self.ctx.room.remote_participants.values()

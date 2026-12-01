@@ -115,7 +115,7 @@ def no_keys(monkeypatch):
 @pytest.mark.parametrize("missing", ["LIVEKIT_URL", "LIVEKIT_API_KEY", "LIVEKIT_API_SECRET", "OPENAI_API_KEY"])
 async def test_a_missing_key_fails_its_check_instead_of_crashing(no_keys, capsys, missing):
     for var, value in {"LIVEKIT_URL": "http://127.0.0.1:9", "LIVEKIT_API_KEY": "k",
-                       "LIVEKIT_API_SECRET": "s", "OPENAI_API_KEY": "sk-test"}.items():
+                       "LIVEKIT_API_SECRET": "s" * 32, "OPENAI_API_KEY": "sk-test"}.items():
         no_keys.setenv(var, value)
     no_keys.delenv(missing)
     settings = Settings.from_env()

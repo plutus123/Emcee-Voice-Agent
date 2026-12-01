@@ -252,7 +252,8 @@ def main() -> None:
                 break
             stop.wait(1)
     finally:
-        agent_up = procs[0].proc is not None and procs[0].proc.poll() is None
+        # (only on a normal stop: after a give-up the agent may never have joined a room)
+        agent_up = procs[0].proc is not None and procs[0].proc.poll() is None and not gave_up
         for proc in procs:  # signal first: the terminal may already be gone
             proc.signal_stop()
         say("\n[supervisor] stopping…" + (" (Emcee saves its memory and leaves the room)" if agent_up else ""))

@@ -75,6 +75,7 @@ WEB = ROOT / "web"
 ROOM_NAME_OK = set("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_")
 PUBLIC_PATHS = {"/", "/console", "/stage", "/healthz"}
 LOCAL_HOSTNAMES = {"localhost", "127.0.0.1", "[::1]", "::1"}
+LOCAL = web.RequestKey("local", bool)  # the request came from this laptop itself
 MIN_KEY_LEN = 20
 
 ROLES = {
@@ -172,7 +173,7 @@ class StageServer:
         if request.method == "POST" and request.content_type != "application/json":
             # forces a CORS preflight for cross-site requests, which this server never approves
             return web.Response(status=415, text="Content-Type must be application/json")
-        request["local"] = local
+        request[LOCAL] = local
         resp = await handler(request)
         resp.headers.setdefault("Cache-Control", "no-store")
         resp.headers.setdefault("Referrer-Policy", "no-referrer")
@@ -196,7 +197,7 @@ class StageServer:
                 "agent_name": self.settings.agent_name,
                 "mic_identity": self.settings.mic_identity,
                 "event": event.public_dict(),
-                "local": bool(request.get("local")),
+                "local": bool(request.get(LOCAL)),
             }
         )
 
@@ -205,7 +206,7 @@ class StageServer:
         role = str(body.get("role", "stage"))
         if role not in ROLES:
             raise web.HTTPBadRequest(text=f"role must be one of {sorted(ROLES)}")
-        local = bool(request.get("local"))
+        local = bool(request.get(LOCAL))
         if role != "stage" and not local:
             raise web.HTTPForbidden(text="the operator console only works on the show laptop itself")
         # Other machines may only watch the show room, and never bring an agent into a room.
@@ -246,7 +247,7 @@ class StageServer:
 
     async def ensure_agent(self, request: web.Request) -> web.Response:
         """Dispatch Emcee into the room if no agent participant (and no pending dispatch) exists."""
-        if not request.get("local"):
+        if not request.get(LOCAL):
             raise web.HTTPForbidden(text="only the show laptop can summon Emcee")
         body = await self._json(request)
         room = self._room(body.get("room"))
@@ -312,10 +313,10 @@ def main() -> None:
     access_key = os.environ.get("EMCEE_ACCESS_KEY", "").strip() or None
     if access_key and (not access_key.isascii() or len(access_key) < MIN_KEY_LEN):
         raise SystemExit(f"EMCEE_ACCESS_KEY must be at least {MIN_KEY_LEN} plain ASCII characters "
-                         "(e.g. the output of: python -c 'import secrets; print(secrets.token_urlsafe(24))').")
+                         "(e.g. the output of: python3 -c 'import secrets; print(secrets.token_urlsafe(24))').")
     if args.lan and not access_key:
         raise SystemExit("--lan needs EMCEE_ACCESS_KEY in .env.local "
-                         "(e.g. python -c 'import secrets; print(secrets.token_urlsafe(24))').")
+                         "(e.g. python3 -c 'import secrets; print(secrets.token_urlsafe(24))').")
     host = "0.0.0.0" if args.lan else "127.0.0.1"
     server = StageServer(Settings.from_env(), access_key=access_key)
 

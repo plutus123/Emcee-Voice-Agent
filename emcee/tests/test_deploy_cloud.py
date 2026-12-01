@@ -317,6 +317,7 @@ def test_a_checkout_without_livekit_toml_does_not_create_a_second_agent(checkout
     with pytest.raises(SystemExit) as e:
         deploy(monkeypatch, "--agent")
     assert "lk agent config --id CA_live123" in str(e.value) and "--new-agent" in str(e.value)
+    assert "if CA_live123 is Emcee's agent" in str(e.value)  # not presented as certain
     assert not [c for c in checkout.calls if c[1:3] in (["agent", "create"], ["agent", "deploy"])]
     deploy(monkeypatch, "--agent", "--new-agent")  # asked for: created
     assert [c for c in checkout.calls if c[1:3] == ["agent", "create"]]
@@ -357,6 +358,43 @@ def test_a_stopped_deploy_still_removes_the_agents_secrets(checkout, monkeypatch
     assert not seen["secrets"].exists() and not seen["secrets"].parent.exists()
 
 
+def test_a_hang_up_still_removes_the_agents_secrets(checkout, monkeypatch):
+    """SIGHUP: the Terminal window running the deploy was closed (or a hang-up reached `... | tee`)."""
+    (checkout.root / "livekit.toml").write_text('[agent]\n  id = "CA_live123"\n', encoding="utf-8")
+    handlers: dict = {}
+    monkeypatch.setattr(dc.signal, "signal", lambda sig, fn: handlers.__setitem__(sig, fn))
+    seen: dict = {}
+
+    def hung_up_mid_upload(cmd, env, cwd):
+        seen["secrets"] = Path(cmd[cmd.index("--secrets-file") + 1])
+        handlers[dc.signal.SIGHUP](dc.signal.SIGHUP, None)
+
+    monkeypatch.setattr(dc, "run_lk", hung_up_mid_upload)
+    with pytest.raises(SystemExit) as e:
+        deploy(monkeypatch, "--agent")
+    assert e.value.code == 129
+    assert not seen["secrets"].exists() and not seen["secrets"].parent.exists()
+
+
+def test_a_hang_up_while_vercel_links_still_puts_env_local_back(checkout, monkeypatch):
+    original = (checkout.root / ".env.local").read_text(encoding="utf-8")
+    handlers: dict = {}
+    monkeypatch.setattr(dc.signal, "signal", lambda sig, fn: handlers.__setitem__(sig, fn))
+
+    def link_rewrites_then_hang_up(cmd, **kw):
+        checkout.calls.append(cmd)
+        if cmd[1:2] == ["link"]:  # a Vercel CLI that pulls the project's environment into .env.local
+            (checkout.root / ".env.local").write_text("# Created by Vercel CLI\n", encoding="utf-8")
+            handlers[dc.signal.SIGHUP](dc.signal.SIGHUP, None)
+        return ""
+
+    monkeypatch.setattr(dc, "run", link_rewrites_then_hang_up)
+    with pytest.raises(SystemExit) as e:
+        deploy(monkeypatch, "--web", "--project", "the-live-one")
+    assert e.value.code == 129
+    assert (checkout.root / ".env.local").read_text(encoding="utf-8") == original
+
+
 def test_a_first_deploy_has_no_earlier_key_to_delete_and_lists_what_it_sends(checkout, monkeypatch, capsys):
     checkout.agents["list"] = ""
     with open(checkout.root / ".env.local", "a", encoding="utf-8") as f:
@@ -386,3 +424,121 @@ def test_no_doc_or_message_says_to_run_the_deploy_without_a_flag():
             continue
         bare = re.findall(r"python3? scripts/deploy_cloud\.py(?![ \t]+--)", path.read_text(encoding="utf-8"))
         assert not bare, (path.name, bare)
+
+
+# -- round 6: nothing of a key in the output, no site forked by a typo, no guessed agent ----------
+SECRETS = {"LIVEKIT_API_KEY": "Kq7Zw" + "1" * 10, "LIVEKIT_API_SECRET": "Vx3Pj" + "2" * 30,
+           "EMCEE_OPERATOR_KEY": "Op9Rt" + "3" * 25, "EMCEE_ACCESS_KEY": "St4Gh" + "4" * 25}
+
+
+def test_the_deploy_output_shows_nothing_of_a_key_or_secret(checkout, monkeypatch, capsys):
+    """Deploy output gets pasted and logged: not even the first characters of a key."""
+    env = LIVE_ENV
+    for name, value in SECRETS.items():
+        env = re.sub(rf"^{name}=.*$", f"{name}={value}", env, flags=re.M)
+    (checkout.root / ".env.local").write_text(env + "EMCEE_WEB_URL=https://live.example.app\n", encoding="utf-8")
+    (checkout.root / ".vercel").mkdir()
+    (checkout.root / ".vercel" / "project.json").write_text("{}", encoding="utf-8")
+    monkeypatch.setattr(dc, "live_access_keys", lambda vercel: True)
+    deploy(monkeypatch, "--web")
+    out = capsys.readouterr()
+    shown = out.out + out.err
+    for name, value in SECRETS.items():
+        assert value[:3] not in shown, name
+        assert f"  {name} = (set, hidden)" in shown
+    assert "/console#key=(hidden)" in shown and "/stage#key=(hidden)" in shown
+
+
+def test_an_unknown_project_name_stops_before_anything_is_linked(checkout, monkeypatch):
+    """`vercel link --yes --project <typo>` would create a new project: the pages would go to a new
+    site and the live one would stay as it is."""
+    def vercel_cli(cmd, **kw):
+        checkout.calls.append(cmd)
+        unknown = cmd[1:3] == ["project", "inspect"] and cmd[3] != "the-live-one"
+        return SimpleNamespace(returncode=1 if unknown else 0, stdout="",
+                               stderr="Error: Project not found (the-live-onee)\n" if unknown else "")
+
+    monkeypatch.setattr(dc.subprocess, "run", vercel_cli)
+    with pytest.raises(SystemExit) as e:
+        deploy(monkeypatch, "--web", "--project", "the-live-onee")
+    assert "no project named 'the-live-onee'" in str(e.value) and "https://live.example.app" in str(e.value)
+    assert ["vercel", "project", "inspect", "the-live-onee"] in checkout.calls  # a read-only look-up
+    assert not [c for c in checkout.calls if c[1:2] in (["link"], ["deploy"], ["env"])]
+    assert "EMCEE_WEB_URL=https://live.example.app" in (checkout.root / ".env.local").read_text(encoding="utf-8")
+    # the right name goes ahead
+    monkeypatch.setattr(dc, "live_access_keys", lambda vercel: True)
+    monkeypatch.setattr(dc, "deploy_web", lambda env, vercel: None)
+    deploy(monkeypatch, "--web", "--project", "the-live-one")
+    assert ["vercel", "link", "--yes", "--project", "the-live-one"] in checkout.calls
+
+
+def test_a_first_site_needs_no_existing_project(checkout, monkeypatch):
+    """No EMCEE_WEB_URL yet: --project names the project to create, nothing is looked up."""
+    (checkout.root / ".env.local").write_text(LIVE_ENV, encoding="utf-8")
+    monkeypatch.setattr(dc, "live_access_keys", lambda vercel: False)
+    monkeypatch.setattr(dc, "deploy_web", lambda env, vercel: None)
+    deploy(monkeypatch, "--web", "--project", "my-new-site")
+    assert not [c for c in checkout.calls if c[1:3] == ["project", "inspect"]]
+    assert ["vercel", "link", "--yes", "--project", "my-new-site"] in checkout.calls
+
+
+@pytest.mark.parametrize("address, warned", [("https://new.example.app", True), ("https://live.example.app", False)])
+def test_pages_that_land_on_a_different_site_are_pointed_out(checkout, monkeypatch, capsys, address, warned):
+    (checkout.root / ".vercel").mkdir()
+    (checkout.root / ".vercel" / "project.json").write_text("{}", encoding="utf-8")
+    monkeypatch.setattr(dc, "live_access_keys", lambda vercel: True)
+    monkeypatch.setattr(dc, "run", lambda cmd, **kw: checkout.calls.append(cmd) or f"Aliased: {address}")
+    deploy(monkeypatch, "--web")
+    out = capsys.readouterr().out
+    assert ("different site than before" in out and "https://live.example.app, is still live" in out) is warned
+    assert f"EMCEE_WEB_URL={address}" in (checkout.root / ".env.local").read_text(encoding="utf-8")
+
+
+def test_with_several_agents_the_relink_hint_guesses_none(checkout, monkeypatch):
+    """Another app's agent may share the LiveKit project: no ready-made command for a guessed one."""
+    checkout.agents["list"] = "│ CA_aaaOtherApp │ us-east │ Running │\n│ CA_zzzEmcee │ us-east │ Running │"
+    with pytest.raises(SystemExit) as e:
+        deploy(monkeypatch, "--agent")
+    msg = str(e.value)
+    assert "2 agents: CA_aaaOtherApp, CA_zzzEmcee" in msg and 'agent_name "emcee-cloud"' in msg
+    assert "lk agent config --id CA_aaaOtherApp)" in msg and "lk agent config --id CA_zzzEmcee)" in msg
+    assert "lk agent logs --id <ID>)" in msg and "#" not in msg  # (no comments in lines to paste)
+    assert not [c for c in checkout.calls if c[1:3] in (["agent", "create"], ["agent", "deploy"])]
+
+
+def test_a_stopped_deploy_does_not_leave_lk_running(tmp_path, monkeypatch):
+    """Without a terminal, run_lk runs `lk agent deploy` under `script` (a pseudo-terminal) in its own
+    process group. When the deploy itself is stopped while lk runs (SIGTERM or SIGHUP end it with
+    SystemExit, Ctrl+C with KeyboardInterrupt), run_lk's finally must stop lk too."""
+    import contextlib
+    import os
+    import time
+
+    started = tmp_path / "lk.pid"
+    fake = tmp_path / "lk"  # a deploy that takes a while
+    fake.write_text(f'#!/bin/sh\necho $$ > "{started}"\nexec sleep 30\n')
+    fake.chmod(0o755)
+
+    def stopped_while_lk_runs(*args, **kwargs):  # select.select, while run_lk waits for lk's output
+        for _ in range(200):
+            if started.exists() and started.read_text().strip():
+                break
+            time.sleep(0.05)
+        raise SystemExit(143)  # what the SIGTERM handler does
+
+    monkeypatch.setattr(dc.select, "select", stopped_while_lk_runs)
+    with pytest.raises(SystemExit):
+        dc.run_lk([str(fake), "agent", "deploy"], dict(os.environ), tmp_path)
+    pid = int(started.read_text())
+    try:
+        for _ in range(100):
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                break
+            time.sleep(0.05)
+        else:
+            pytest.fail("lk was left running after the deploy stopped")
+    finally:
+        with contextlib.suppress(ProcessLookupError):
+            os.kill(pid, dc.signal.SIGKILL)

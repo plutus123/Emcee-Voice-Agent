@@ -10,8 +10,9 @@
 //       - take the console over on purpose (the takeover question only prevents accidents) or
 //         steer Emcee from a control page (a stage display itself is watch-only);
 //       - use up the free ElevenLabs, LiveKit and model allowances before the show.
-//     Open pages only run the show room (EMCEE_ROOM): asking for another room is refused, so they
-//     can't start more cloud Emcees. A laptop-run show in that room is exposed the same way.
+//     Open pages only run the show room (EMCEE_ROOM): a console, control or summon request for
+//     another room is refused and a stage display is always given the show room, so they can't
+//     start more cloud Emcees. A laptop-run show in that room is exposed the same way.
 //     Any other value, or none, keeps the keys below. Locking again stops only new connections:
 //     pages already connected stay connected, and a token handed out works until it expires
 //     (README, "Who can open Emcee").

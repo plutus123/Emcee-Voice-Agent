@@ -33,7 +33,7 @@ const ui = {
   hostMeter: $('meter-host'), agentMeter: $('meter-agent'),
   summon: $('btn-summon'), reload: $('btn-reload'), clear: $('btn-clear'), sysMsg: $('system-msg'),
   newShow: $('btn-new-show'), saveLog: $('btn-save-log'),
-  modeBox: $('mode'), respond: $('btn-respond'), stop: $('btn-stop'),
+  modeBox: $('mode'), respond: $('btn-respond'), stop: $('btn-stop'), respondMsg: $('respond-msg'),
   sayText: $('txt-say'), sayExact: $('btn-say-exact'), sayOwn: $('btn-say-own'), cues: $('cues'),
   now: $('in-now'), next: $('in-next'), segment: $('in-segment'), notes: $('in-notes'),
   names: $('lineup-names'), showBtn: $('btn-show'), showMsg: $('show-msg'), lineup: $('lineup'),
@@ -262,6 +262,12 @@ function micPublished(r) {
 async function publishMic(r) {
   try {
     const track = await ensureLiveMic();
+    if (room() !== r) {
+      // This Room ended while the input was opening: let go of the input if the console stopped
+      // (taken over, refused, Disconnect); a Room that replaced it publishes the input itself.
+      if (!isLive()) await releaseMic();
+      return;
+    }
     if (!micPublished(r)) {
       await r.localParticipant.publishTrack(track, {
         source: Track.Source.Microphone,
@@ -476,13 +482,15 @@ async function summon(auto = false) {
         : state.config.hosted
           ? 'Asked LiveKit Cloud to start Emcee (its first start can take about 20 s)…'
           : 'Asked LiveKit to send Emcee. Is the agent (run_show.py / agent.py) running on this laptop?';
-    ui.sysMsg.textContent = msg;
-    state.summonMsg = res.agent_present ? '' : msg; // cleared when Emcee joins
+    const here = !res.agent_present && findEmcee(room(), agentName()); // joined while we asked
+    ui.sysMsg.textContent = here ? '' : msg;
+    state.summonMsg = res.agent_present || here ? '' : msg; // cleared when Emcee joins
     if (!auto) toast(msg);
     return res;
   } catch (err) {
-    ui.sysMsg.textContent = `Summon failed: ${err?.message || err}`;
-    if (!auto) toast(ui.sysMsg.textContent, true);
+    ui.sysMsg.textContent = findEmcee(room(), agentName()) ? '' : `Summon failed: ${err?.message || err}`;
+    state.summonMsg = ui.sysMsg.textContent; // moot once Emcee joins after all
+    if (!auto) toast(`Summon failed: ${err?.message || err}`, true);
     return null;
   }
 }
@@ -511,6 +519,10 @@ function handleEvent(evt) {
     const e2e = evt.timing?.e2e_s ?? evt.latency_s;
     if (typeof e2e === 'number') ui.latency.textContent = `Latency ${e2e.toFixed(1)}s`;
   } else if (evt.type === 'notice') addLine('system', evt.text, '', '', evt.ts);
+  else if (evt.type === 'respond_now' && evt.status === 'answering') {
+    // a waiting Respond now ended (a passing status: not a feed line, not in the saved transcript)
+    respondSays(evt.why === 'cap' ? 'The host kept talking: Emcee answers what it heard so far' : RESPOND_SAYS.answering);
+  }
 }
 
 function addLine(kind, text, verdict, reason, ts) {
@@ -739,17 +751,42 @@ function meterLoop() {
   requestAnimationFrame(meterLoop);
 }
 
+const RESPOND_SAYS = {
+  answering: 'Emcee is answering…',
+  queued: "Emcee answers right after the line it's saying",
+  waiting: 'Waiting for the host to finish the line…',
+  already_answering: 'Emcee is already answering that line',
+};
+let respondTimer = null;
+
+/** The short note under Respond now / Stop (empty clears it). */
+function respondSays(text, ms = 5000) {
+  clearTimeout(respondTimer);
+  ui.respondMsg.textContent = text;
+  if (text) respondTimer = setTimeout(() => (ui.respondMsg.textContent = ''), ms);
+}
+
 function respondNow() {
-  if (!ui.respond.disabled) command('respond_now', {}, 'Emcee is responding…').catch(() => {});
+  if (ui.respond.disabled) return;
+  command('respond_now')
+    .then((res) => {
+      const status = res?.status;
+      // (an older Emcee returns no status)
+      respondSays(RESPOND_SAYS[status] || 'Emcee is responding…', status === 'waiting' ? 12_000 : 5000);
+    })
+    .catch(() => respondSays(''));
 }
 
 function stopTalking() {
-  if (!ui.stop.disabled) command('stop', {}, 'Stopped').catch(() => {});
+  if (ui.stop.disabled) return;
+  respondSays(''); // a Respond now that was waiting is cancelled too
+  command('stop', {}, 'Stopped').catch(() => {});
 }
 
 function say(verbatim) {
   const text = ui.sayText.value.trim();
   if (!text) return toast('Type what Emcee should say first', true);
+  respondSays(''); // a Say replaces a waiting Respond now
   command('say', { text, verbatim }, verbatim ? 'Emcee will say it' : 'Emcee will say it in its own words')
     .then(() => {
       ui.sayText.value = '';
@@ -835,7 +872,10 @@ function bind() {
   ui.sayOwn.addEventListener('click', () => say(false));
   ui.cues.addEventListener('click', (e) => {
     const b = e.target.closest('button[data-cue]');
-    if (b) command('cue', { cue: b.dataset.cue }, `Cue sent: ${b.textContent.trim()}`).catch(() => {});
+    if (b) {
+      respondSays(''); // a cue replaces a waiting Respond now
+      command('cue', { cue: b.dataset.cue }, `Cue sent: ${b.textContent.trim()}`).catch(() => {});
+    }
   });
   for (const el of [ui.now, ui.next, ui.segment, ui.notes]) {
     el.addEventListener('input', () => {

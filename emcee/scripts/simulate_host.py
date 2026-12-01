@@ -302,7 +302,7 @@ async def run(args: argparse.Namespace) -> int:
     while not sim.agent_identity and time.monotonic() - t0 < 60:
         await asyncio.sleep(0.2)
     if not sim.agent_identity:
-        print("Emcee never joined. Is `python agent.py dev` running?")
+        print("Emcee never joined. Is `python3 agent.py dev` running?")
         return 2
     print(f"Emcee joined as {sim.agent_identity}; waiting for it to settle...")
     await asyncio.sleep(4)

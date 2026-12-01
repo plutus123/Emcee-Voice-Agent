@@ -1,11 +1,12 @@
 """Emcee — the AI co-host for Shine-on (LiveKit Agents 1.9 · OpenAI gpt-4o-mini).
 
-On show day use `python run_show.py` (runs this worker + the stage server, restarts on crash).
-Run the worker on its own with:
+On show day use `python3 run_show.py` (runs this worker + the stage server, restarts on crash).
+Run the worker on its own with one of these (rehearsal with verbose logs; production mode; an
+emergency join of a room directly, without dispatch):
 
-    python agent.py dev        # rehearsal: verbose logs
-    python agent.py start      # production mode
-    python agent.py connect --room shineon-stage   # emergency: join a room directly, no dispatch
+    python3 agent.py dev
+    python3 agent.py start
+    python3 agent.py connect --room shineon-stage
 
 The worker registers as "emcee" (EMCEE_AGENT_NAME) and is dispatched into the room by the
 console/stage tokens minted by stage_server.py. In LiveKit Cloud the same code runs from the

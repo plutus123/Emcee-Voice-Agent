@@ -140,6 +140,18 @@ class SttBundle:
     stt: stt.STT  # what the session uses (possibly a FallbackAdapter)
     members: list[stt.STT] = field(default_factory=list)
 
+    def words_after_speech(self) -> bool:
+        """True while the speech-to-text in use writes nothing until the host stops talking:
+        OpenAI's transcription (the backup) starts once its own speech detector closes the turn,
+        where Deepgram sends words while the host talks (Respond now waits accordingly)."""
+        active = self.stt
+        if isinstance(active, stt.FallbackAdapter):
+            members = list(getattr(active, "_stt_instances", None) or self.members)
+            status = list(getattr(active, "_status", None) or [])
+            up = [m for m, s in zip(members, status) if getattr(s, "available", True)]
+            active = (up or members or [active])[0]
+        return isinstance(active, openai.STT)
+
     def refresh_vocabulary(self, event: EventConfig, show: ShowState) -> None:
         """Push performer / sponsor names to the live recognisers."""
         terms = stt_keyterms(event, show)

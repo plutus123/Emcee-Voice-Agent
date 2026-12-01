@@ -235,10 +235,6 @@ def ensure_access_keys(env: dict[str, str], *, rotate: bool, live_keys: bool = F
     return bool(fresh)
 
 
-def mask(value: str) -> str:
-    return value[:4] + "…" if value else "?"
-
-
 def dotenv_quote(value: str) -> str:
     return '"' + value.replace("\\", "\\\\").replace('"', '\\"') + '"'
 
@@ -329,11 +325,23 @@ def refuse_second_agent(lk: str, env: dict[str, str]) -> None:
         return
     lk_env = {**os.environ, **{k: env[k] for k in ("LIVEKIT_URL", "LIVEKIT_API_KEY", "LIVEKIT_API_SECRET")}}
     ids = sorted(set(re.findall(r"\bCA_[A-Za-z0-9]+", run([lk, "agent", "list"], env=lk_env, capture=True))))
-    if ids:
-        die(f"there is no livekit.toml here, but this LiveKit project already runs agent {', '.join(ids)}.\n"
-            "  Copy livekit.toml from the folder you deployed from, or link this folder to that agent:\n"
-            f"    cd {shlex.quote(str(ROOT))} && (set -a; . ./.env.local; set +a; lk agent config --id {ids[0]})\n"
-            "  then run this again. To create another agent anyway, add --new-agent.")
+    if not ids:
+        return
+    here = f"cd {shlex.quote(str(ROOT))} && (set -a; . ./.env.local; set +a; lk agent "
+    if len(ids) == 1:
+        how = (f"  Or, if {ids[0]} is Emcee's agent, link this folder to it:\n"
+               f"    {here}config --id {ids[0]})\n")
+    else:
+        # another app's agent may share the project: never hand out a command for a guessed one
+        how = ("  Or link this folder to Emcee's agent, the one whose log says agent_name \"emcee-cloud\".\n"
+               "  To read an agent's log (Ctrl+C to stop):\n"
+               f"    {here}logs --id <ID>)\n"
+               "  Then run the line for Emcee's agent:\n"
+               + "".join(f"    {here}config --id {i})\n" for i in ids))
+    agents = f"agent {ids[0]}" if len(ids) == 1 else f"{len(ids)} agents: {', '.join(ids)}"
+    die(f"there is no livekit.toml here, but this LiveKit project already runs {agents}.\n"
+        "  Copy livekit.toml from the folder you deployed Emcee from.\n" + how +
+        "  Then run this again. To create another agent anyway, add --new-agent.")
 
 
 def deploy_agent(env: dict[str, str], region: str) -> None:
@@ -426,9 +434,26 @@ def check_vercel_link(env: dict[str, str], project: str | None) -> None:
         return
     die(f".vercel/ (this folder's link to its Vercel project) is missing, but .env.local says the pages "
         f"are live at {env['EMCEE_WEB_URL']}.\n"
-        "  Copy .vercel/ from the folder you deployed from, or name that site's Vercel project:\n"
+        "  Copy .vercel/ from the folder you deployed from, or name that site's Vercel project (it must\n"
+        "  exist already: the script stops on an unknown name, which Vercel would create as a new site):\n"
         "    python3 scripts/deploy_cloud.py --web --project <its name in the Vercel dashboard>\n"
         "  To start a new site instead, delete EMCEE_WEB_URL from .env.local.")
+
+
+def check_named_project(vercel: str, env: dict[str, str], project: str | None) -> None:
+    """--project with .vercel/ missing and a site already live: `vercel link --yes` would create a
+    project it doesn't find, so a misspelt name would put the pages on a new site and leave the
+    live one as it is. Look the name up first (read-only) and stop if there is no such project."""
+    if (ROOT / ".vercel" / "project.json").exists() or not project or not env.get("EMCEE_WEB_URL"):
+        return
+    with env_file_guard():
+        res = subprocess.run([vercel, "project", "inspect", project], cwd=ROOT, capture_output=True, text=True,
+                             stdin=subprocess.DEVNULL)
+    if res.returncode != 0:
+        said = (res.stderr or res.stdout).strip().splitlines()
+        die(f"Vercel has no project named '{project}'{' (' + said[-1][:200] + ')' if said else ''}.\n"
+            f"  The pages are live at {env['EMCEE_WEB_URL']}: give that site's project name exactly as the\n"
+            "  Vercel dashboard shows it. (Linking an unknown name would create a new project and a new site.)")
 
 
 def link_project(vercel: str, project: str | None) -> None:
@@ -471,7 +496,7 @@ def deploy_web(env: dict[str, str], vercel: str) -> None:
             if res.returncode != 0:
                 sys.stderr.write(res.stderr[-800:])
                 die(f"could not set {name} on Vercel")
-            print(f"  {name} = {mask(value) if name in sensitive else value}")
+            print(f"  {name} = {'(set, hidden)' if name in sensitive else value}")  # nothing of a key
 
         step("Deploying the web app to Vercel (production)…")
         out = run([vercel, "deploy", "--prod", "--yes"], capture=True)
@@ -479,9 +504,14 @@ def deploy_web(env: dict[str, str], vercel: str) -> None:
     if not site:
         print(out[-1500:])
         die("deployed, but could not find the site address in Vercel's output")
+    before = (env.get("EMCEE_WEB_URL") or "").rstrip("/")
     set_env_values({"EMCEE_WEB_URL": site}, "Hosted web app (scripts/deploy_cloud.py)")
     env["EMCEE_WEB_URL"] = site
     print(f"  live at {site}")
+    if before and before != site:
+        print(f"\n⚠ The pages went to a different site than before. The old one, {before}, is still live as it\n"
+              "  was: anyone with its address can still use it if its pages were open. If it should go, delete\n"
+              "  that project in the Vercel dashboard (Settings, at the bottom). .env.local now has the new address.")
 
 
 def open_access(env: dict[str, str]) -> bool:
@@ -514,7 +544,7 @@ def print_links(env: dict[str, str], *, reveal: bool) -> None:
     if not op or not stage:
         # a link ending in "#key=" would make the browser forget the key it already has
         die("the access keys are missing from .env.local (copy them back, or use --rotate-keys)")
-    show = (lambda k: quote(k, safe="")) if reveal else mask
+    show = (lambda k: quote(k, safe="")) if reveal else (lambda k: "(hidden)")
     if reveal:
         print("\n  Don't show this terminal on a projected or mirrored screen: the links below hold the keys.")
     print(f"""
@@ -528,9 +558,10 @@ def print_links(env: dict[str, str], *, reveal: bool) -> None:
 
 
 def main() -> None:
-    # A stopped deploy (SIGTERM) still runs its clean-up: the temporary folder holding the
-    # agent's secrets file is removed, as on Ctrl+C.
+    # A stopped deploy (SIGTERM, SIGHUP) still runs its clean-up, as on Ctrl+C: the temporary
+    # folder holding the agent's secrets file is removed, and .env.local is put back if needed.
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
+    signal.signal(signal.SIGHUP, lambda *_: sys.exit(129))  # a closed Terminal window, or a hang-up through a pipe
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--all", action="store_true", help="deploy both: the agent to LiveKit Cloud and the web app to Vercel")
     p.add_argument("--agent", action="store_true", help="deploy the agent to LiveKit Cloud")
@@ -565,6 +596,7 @@ def main() -> None:
             refuse_second_agent(lk, env)
     vercel = vercel_ready() if web else ""
     if web:
+        check_named_project(vercel, env, args.project)
         link_project(vercel, args.project)
         ensure_access_keys(env, rotate=args.rotate_keys, live_keys=live_access_keys(vercel))
     if agent:

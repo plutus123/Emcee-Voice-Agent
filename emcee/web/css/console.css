@@ -122,6 +122,7 @@ input[type="range"] { padding: 0; accent-color: var(--gold); }
 .btn.ears[data-on="true"] { background: #11281f; border-color: #1f6b4a; color: #b6f5d8; }
 .btn.ears[data-on="false"] { background: #2a1219; border-color: #6b1f2e; color: #ffb3bd; }
 .big-actions { display: flex; gap: 10px; }
+.big-actions + .hint:not(:empty) { margin-top: 8px; }
 
 .segmented { display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; background: var(--card-2); padding: 5px; border-radius: 12px; border: 1px solid var(--line); }
 .segmented button {

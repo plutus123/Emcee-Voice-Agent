@@ -82,14 +82,41 @@ export function keepAccessKey() {
 }
 
 /** This tab's console seat: a random id kept for the life of the tab (sessionStorage survives a
- * reload, also of a crashed tab, but not a new tab). The hosted API lets a console take back a
- * seat its own tab still holds: LiveKit lists a crashed or cut-off console for about 20 s. */
-function tabSeat() {
+ * reload, also of a crashed tab). The hosted API lets a console take back a seat its own tab still
+ * holds: LiveKit lists a crashed or cut-off console for about 20 s. A duplicated tab (Duplicate
+ * tab, window.open) starts with a copy of sessionStorage, seat included, so each page holds a Web
+ * Lock on its seat while it is open: a copy finds the lock taken, picks a new seat and is asked
+ * like any other console. (Pages without Web Locks, plain http on the LAN, keep the copied seat;
+ * the laptop's own server never asks anyway.) */
+const newSeat = () =>
+  Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) => b.toString(16).padStart(2, '0')).join('');
+const seatsHeld = new Map(); // seat -> Promise<boolean>: does this page hold that seat's lock?
+
+function holdSeat(seat) {
+  const locks = globalThis.navigator?.locks;
+  if (!locks) return Promise.resolve(true);
+  return new Promise((resolve) => {
+    locks
+      .request(`emcee.seat.${seat}`, { ifAvailable: true }, (lock) => {
+        resolve(!!lock);
+        return lock ? new Promise(() => {}) : undefined; // held until this page goes away
+      })
+      .catch(() => resolve(true));
+  });
+}
+
+async function tabSeat() {
   try {
     let seat = sessionStorage.getItem('emcee.seat');
+    if (seat) {
+      if (!seatsHeld.has(seat)) seatsHeld.set(seat, holdSeat(seat));
+      if (!(await seatsHeld.get(seat))) seat = null; // the open tab this one was copied from holds it
+    }
     if (!seat) {
-      seat = Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) => b.toString(16).padStart(2, '0')).join('');
+      seat = newSeat();
       sessionStorage.setItem('emcee.seat', seat);
+      seatsHeld.set(seat, holdSeat(seat));
+      await seatsHeld.get(seat);
     }
     return seat;
   } catch {
@@ -218,7 +245,7 @@ export class ShowConnection {
     let room;
     try {
       const request = { role: this.role, room: this.roomName };
-      if (this.role === 'console') request.seat = tabSeat();
+      if (this.role === 'console') request.seat = await tabSeat();
       if (this.takeover) request.takeover = true;
       const { url, token } = await api('/api/token', request);
       room = new Room({

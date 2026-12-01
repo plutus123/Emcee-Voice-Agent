@@ -82,8 +82,9 @@ def test_nothing_happens_without_a_venv_or_a_second_time(tmp_path, project):
 def test_run_show_stops_with_the_install_command_when_packages_are_missing(project):
     shutil.copy2(ROOT / "run_show.py", project / "run_show.py")
     started = time.monotonic()
+    # (no PYTHONPATH: with the venv's packages on it, as in the foreign-Python replay, nothing is missing)
     out = subprocess.run([sys.executable, str(project / "run_show.py"), "--fresh"], capture_output=True, text=True,
-                         timeout=60, env={k: v for k, v in os.environ.items() if k != "EMCEE_REEXEC"})
+                         timeout=60, env={k: v for k, v in os.environ.items() if k not in ("EMCEE_REEXEC", "PYTHONPATH")})
     assert out.returncode == 1 and time.monotonic() - started < 30  # no restart loop
     lines = out.stderr.strip().splitlines()
     assert len(lines) == 1 and "packages are missing (python-dotenv, PyYAML, livekit-agents, livekit-api, aiohttp, " \

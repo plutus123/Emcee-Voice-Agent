@@ -199,15 +199,30 @@ test('open pages: a stage display stays watch-only and never brings Emcee', asyn
 });
 
 test('open pages only run the show room: another room is refused, never switched', async () => {
-  await withOpenAccess('1', async () => {
-    for (const role of ['console', 'control']) {
-      const r = await call(token, { body: { role, room: 'rehearsal-1' } });
-      assert.equal(r.status, 403, role);
-      assert.match(r.text, /open pages only run the show room \(shineon-stage\); lock the pages to use another room/);
-      assert.equal((await call(token, { body: { role, room: 'shineon-stage' } })).status, 200, role);
-    }
-    assert.equal((await call(ensureAgent, { body: { room: 'rehearsal-1' } })).status, 403);
-  });
+  const saved = livekit.listParticipants;
+  const looked = [];
+  livekit.listParticipants = async (room) => looked.push(room) && [];
+  try {
+    await withOpenAccess('1', async () => {
+      // any page can send takeover or a seat, and a room name differs from the show room in casing alone
+      for (const room of ['rehearsal-1', 'SHINEON-STAGE', 'Shineon-Stage']) {
+        for (const extra of [{}, { takeover: true }, { seat: 'a'.repeat(32) }]) {
+          for (const role of ['console', 'control']) {
+            const r = await call(token, { body: { role, room, ...extra } });
+            assert.equal(r.status, 403, `${role} ${room} ${JSON.stringify(extra)}`);
+            assert.match(r.text, /open pages only run the show room \(shineon-stage\); lock the pages to use another room/);
+          }
+        }
+        assert.equal((await call(ensureAgent, { body: { room } })).status, 403, room);
+      }
+      assert.deepEqual(looked, [], 'a refused room was looked up in LiveKit first');
+      for (const role of ['console', 'control']) {
+        assert.equal((await call(token, { body: { role, room: 'shineon-stage' } })).status, 200, role);
+      }
+    });
+  } finally {
+    livekit.listParticipants = saved;
+  }
   // the operator key, on locked pages, still picks any room
   assert.equal((await call(token, { key: OPERATOR, body: { role: 'console', room: 'rehearsal-1' } })).json.room, 'rehearsal-1');
 });
@@ -229,6 +244,8 @@ for (const [label, open, key, role, bringsEmcee] of [
       assert.equal(rc.departureTimeout, 180);
       assert.equal(rc.emptyTimeout, 900);
       assert.deepEqual((rc.agents ?? []).map((a) => a.agentName), bringsEmcee ? ['emcee-cloud'] : []);
+      const c = claims(r.json.token);
+      assert.equal(c.exp - c.nbf, 600, 'every token is good for 10 minutes'); // (a connected page renews its own)
     });
   });
 }
@@ -277,6 +294,7 @@ test('open pages: the console can summon Emcee without a key, into the show room
       assert.equal(r.status, 200);
       assert.equal(r.json.dispatched, true);
       assert.equal((await call(ensureAgent, { body: { room: 'rehearsal-1' } })).status, 403);
+      assert.equal((await call(ensureAgent, { body: { room: 'SHINEON-STAGE' } })).status, 403);
     });
     assert.deepEqual(made, [['shineon-stage', 'emcee-cloud']]);
     assert.equal((await call(ensureAgent, { body: {} })).status, 403); // locked: no key, no summon

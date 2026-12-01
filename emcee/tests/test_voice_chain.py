@@ -470,7 +470,7 @@ async def test_after_a_healthy_socket_the_pauses_start_short_again(eleven, monke
     t = server.connect_times
     assert len(t) >= 7, t
     assert t[3] - t[2] >= 0.4  # grown to the cap before the healthy socket
-    assert t[5] - t[4] >= 0.3  # the fifth stayed up until it was retired: healthy
+    assert t[5] - t[4] >= 0.25  # the fifth stayed up until it was retired (~0.3 s; measured from the server side)
     assert t[6] - t[5] < 0.3, t  # then reset: 0.1 s (without the reset: 0.4 s)
 
 
@@ -543,3 +543,42 @@ async def test_a_voice_held_back_when_the_voices_close_stays_out(eleven):
         await TtsBundle(tts=voices, primary="elevenlabs", elevenlabs_tts=voice).aclose()  # a session restart
         assert not voices._held  # a closed chain holds nothing back
     assert events == [] and voices._status[0].available is False  # and the line's end brings nothing back
+
+
+@pytest.mark.asyncio
+async def test_a_line_that_ends_while_the_voices_close_starts_no_probe(eleven, monkeypatch):
+    """voice-e checker: a line that ends while aclose() waits for ElevenLabs' account check runs
+    its deferred recovery probe. A closing chain must not start it (_wants_probe honours
+    _closing): without that check a probe task of a voice being thrown away is started (and
+    then cancelled by LiveKit's own aclose())."""
+    server, chain = eleven
+    server.drop_on = "Absolutely"  # ElevenLabs fails on the first sentence: the backup says the line
+    voices, voice, backup, events = chain()
+    gate = asyncio.Event()
+    speaking: list[asyncio.Future] = []
+
+    async def line():
+        async for word in words(LINE):
+            yield word
+        await gate.wait()  # the line is still being written when the voices close
+
+    async def check_ended_by_the_close():
+        try:
+            await asyncio.sleep(30)
+        finally:  # the line ends while aclose() waits for this check
+            gate.set()
+            await asyncio.wait_for(asyncio.shield(speaking[0]), 3)
+        return ""
+
+    monkeypatch.setattr(voice, "check_account", check_ended_by_the_close)
+    speaking.append(asyncio.ensure_future(speak(voices, line())))
+    for _ in range(150):
+        if backup.said and 0 in voices._deferred_probes:
+            break
+        await asyncio.sleep(0.02)
+    assert backup.said == [FIRST] and 0 in voices._deferred_probes and 0 in voices._checks
+    await TtsBundle(tts=voices, primary="elevenlabs", elevenlabs_tts=voice).aclose()
+    assert speaking[0].done() and backup.said == [FIRST, SECOND]
+    assert voices._status[0].recovering_stream_task is None  # no probe started by the closing chain
+    await asyncio.sleep(0.2)
+    assert server.texts() == [FIRST]  # ElevenLabs was sent nothing after its failure
