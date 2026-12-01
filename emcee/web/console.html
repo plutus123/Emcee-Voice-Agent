@@ -3,6 +3,7 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <link rel="icon" href="data:," /><!-- no favicon request: a 404 there is a console error -->
   <title>Emcee Console · Shine-on</title>
   <link rel="stylesheet" href="/static/css/console.css" />
 </head>
@@ -23,6 +24,8 @@
     <form method="dialog">
       <h2 id="takeover-title">Another console is running this show. Take it over?</h2>
       <p>Taking over disconnects that console, and its mixer input with it.</p>
+      <p>If this laptop's console just crashed or lost its connection, this is probably its old
+        connection, which LiveKit drops within about 20 s: choose Yes, or wait and click Connect again.</p>
       <div class="row">
         <button value="no" class="btn" autofocus>No, leave it running</button>
         <button value="yes" class="btn danger">Yes, take it over</button>

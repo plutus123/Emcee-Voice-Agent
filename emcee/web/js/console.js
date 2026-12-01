@@ -64,6 +64,7 @@ const state = {
   showDirty: false,
   seen: new Set(),
   summonTimer: null,
+  summonMsg: '', // the "on its way" hint shown until Emcee joins
   lastSummon: 0,
   warnings: new Map(),
   log: [], // every host / Emcee / system line this console received, for "Save transcript"
@@ -362,6 +363,8 @@ async function applyOutput() {
 // ------------------------------------------------------------------------------------------
 function onAgent(p) {
   clearTimeout(state.summonTimer);
+  if (state.summonMsg && ui.sysMsg.textContent === state.summonMsg) ui.sysMsg.textContent = ''; // Emcee is here
+  state.summonMsg = '';
   applyAgentAttributes(p);
   syncState();
 }
@@ -474,6 +477,7 @@ async function summon(auto = false) {
           ? 'Asked LiveKit Cloud to start Emcee (its first start can take about 20 s)…'
           : 'Asked LiveKit to send Emcee. Is the agent (run_show.py / agent.py) running on this laptop?';
     ui.sysMsg.textContent = msg;
+    state.summonMsg = res.agent_present ? '' : msg; // cleared when Emcee joins
     if (!auto) toast(msg);
     return res;
   } catch (err) {
@@ -657,9 +661,15 @@ async function onConnected(r) {
 /** "Another console is running this show. Take it over?" Yes only on a click on Yes: Enter (No
  * has the focus) and Esc both answer No. */
 function askTakeover() {
+  setConnectButton(false); // not connected (yet): the button behind the question says Connect
+  ui.connect.disabled = true;
   return new Promise((resolve) => {
     ui.takeover.returnValue = 'no';
-    ui.takeover.addEventListener('close', () => resolve(ui.takeover.returnValue === 'yes'), { once: true });
+    ui.takeover.addEventListener('close', () => {
+      const yes = ui.takeover.returnValue === 'yes';
+      setConnectButton(yes); // Yes: connecting (Disconnect cancels it); No: Connect again
+      resolve(yes);
+    }, { once: true });
     ui.takeover.showModal();
   });
 }
@@ -687,11 +697,23 @@ async function connect() {
         setControlsEnabled(false);
         setPill(ui.agent, 'Emcee offline', 'offline');
         setConnectButton(false);
+        // Stopped for good (taken over by another console, refused, or disconnected): let go of
+        // the mixer input too, or this laptop's mic indicator stays on.
+        if (state.conn?.stopped) releaseMic();
       }
     },
   });
   setConnectButton(true); // "Disconnect" also cancels pending retries
   await state.conn.start();
+}
+
+async function releaseMic() {
+  const { mic, micMeter } = state;
+  state.mic = null;
+  state.micMeter = null;
+  await micMeter?.cleanup();
+  mic?.mediaStreamTrack?.stop();
+  await mic?.stop();
 }
 
 async function disconnect() {
@@ -700,11 +722,7 @@ async function disconnect() {
   await state.conn?.stop();
   state.conn = null;
   for (const { track } of [...state.emcee.values()]) detachEmcee(track);
-  await state.micMeter?.cleanup();
-  state.micMeter = null;
-  state.mic?.mediaStreamTrack?.stop();
-  await state.mic?.stop();
-  state.mic = null;
+  await releaseMic();
   setControlsEnabled(false);
   setPill(ui.agent, 'Emcee offline', 'offline');
   setConnectButton(false);
@@ -882,6 +900,7 @@ function bind() {
     }
   });
   document.addEventListener('keydown', (e) => {
+    if (ui.takeover.open) return; // the takeover question has the keyboard: Esc and Enter mean No
     if (e.key === 'Escape') {
       e.preventDefault();
       stopTalking();

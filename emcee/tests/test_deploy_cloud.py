@@ -228,3 +228,161 @@ def test_open_pages_get_plain_links_without_keys(capsys):
     assert "https://x.vercel.app/console\n" in out and "https://x.vercel.app/stage\n" in out
     assert "#key=" not in out and "o" * 30 not in out and "a" * 30 not in out
     assert "The pages are open" in out and "--web" in out
+
+
+# -- round 5: explicit deploys only, and never a second agent or site beside the live ones ------
+LIVE_ENV = ("LIVEKIT_URL=wss://show.livekit.cloud\nLIVEKIT_API_KEY=APIlive\nLIVEKIT_API_SECRET=live-secret\n"
+            "OPENAI_API_KEY=sk-live\nEMCEE_OPERATOR_KEY=" + "o" * 30 + "\nEMCEE_ACCESS_KEY=" + "a" * 30 + "\n")
+
+
+@pytest.fixture
+def checkout(tmp_path, monkeypatch):
+    """Another checkout of the project: .env.local copied over, no livekit.toml, no .vercel/.
+    Every outside command is recorded instead of run (no real lk or vercel)."""
+    (tmp_path / ".env.local").write_text(LIVE_ENV + "EMCEE_WEB_URL=https://live.example.app\n", encoding="utf-8")
+    monkeypatch.setattr(dc, "ROOT", tmp_path)
+    monkeypatch.setattr(dc, "ENV_FILE", tmp_path / ".env.local")
+    monkeypatch.setattr(dc, "tool", lambda name, install: name)
+    monkeypatch.setattr(dc, "vercel_ready", lambda: "vercel")
+    calls: list[list[str]] = []
+    agents = {"list": "│ CA_live123 │ us-east │ Running │"}
+
+    def fake_run(cmd, **kw):
+        calls.append(cmd)
+        return agents["list"] if cmd[1:3] == ["agent", "list"] else "Aliased: https://new.example.app"
+
+    monkeypatch.setattr(dc, "run", fake_run)
+    monkeypatch.setattr(dc, "run_lk", lambda cmd, env, cwd: calls.append(cmd))
+    monkeypatch.setattr(dc.subprocess, "run", lambda cmd, **kw: calls.append(cmd) or SimpleNamespace(
+        returncode=0, stdout="", stderr=""))
+    monkeypatch.setattr(dc.signal, "signal", lambda *a: None)
+    return SimpleNamespace(root=tmp_path, calls=calls, agents=agents)
+
+
+def deploy(monkeypatch, *flags):
+    monkeypatch.setattr(sys, "argv", ["deploy_cloud.py", *flags])
+    dc.main()
+
+
+def test_no_flag_prints_the_help_and_deploys_nothing(checkout, monkeypatch, capsys):
+    with pytest.raises(SystemExit) as e:
+        deploy(monkeypatch)
+    assert e.value.code not in (0, None) and "--all" in str(e.value)
+    assert "--all" in capsys.readouterr().err  # the help
+    assert checkout.calls == []
+
+
+def test_the_script_run_bare_never_reaches_lk_or_vercel(tmp_path):
+    """The real file, run with no flag: help and a non-zero exit before .env.local is even read.
+    PATH holds only fake lk and vercel, which record any call."""
+    fake = tmp_path / "bin"
+    fake.mkdir()
+    for name in ("lk", "vercel"):
+        (fake / name).write_text(f'#!/bin/sh\necho "{name} $*" >> "{tmp_path}/calls.log"\nexit 1\n')
+        (fake / name).chmod(0o755)
+    import subprocess
+
+    out = subprocess.run([sys.executable, str(ROOT / "scripts" / "deploy_cloud.py")], capture_output=True, text=True,
+                         timeout=60, env={"PATH": f"{fake}:/usr/bin:/bin", "HOME": str(tmp_path)})
+    assert out.returncode != 0 and "--all" in out.stderr and "usage:" in out.stderr
+    assert not (tmp_path / "calls.log").exists()
+
+
+def test_all_deploys_the_agent_and_the_web_app(checkout, monkeypatch):
+    (checkout.root / "livekit.toml").write_text('[agent]\n  id = "CA_live123"\n', encoding="utf-8")
+    (checkout.root / ".vercel").mkdir()
+    (checkout.root / ".vercel" / "project.json").write_text("{}", encoding="utf-8")
+    done = []
+    monkeypatch.setattr(dc, "live_access_keys", lambda vercel: True)
+    monkeypatch.setattr(dc, "deploy_agent", lambda env, region: done.append("agent"))
+    monkeypatch.setattr(dc, "deploy_web", lambda env, vercel: done.append("web"))
+    deploy(monkeypatch, "--all")
+    assert done == ["agent", "web"]
+
+
+def test_a_checkout_without_vercel_link_does_not_create_a_second_site(checkout, monkeypatch):
+    with pytest.raises(SystemExit) as e:
+        deploy(monkeypatch, "--web")
+    assert "--project" in str(e.value) and "Copy .vercel/" in str(e.value)
+    assert not [c for c in checkout.calls if c[1:2] == ["link"] or c[1:2] == ["deploy"]]
+    assert "EMCEE_WEB_URL=https://live.example.app" in (checkout.root / ".env.local").read_text(encoding="utf-8")
+    # naming the project links that one
+    monkeypatch.setattr(dc, "live_access_keys", lambda vercel: True)
+    monkeypatch.setattr(dc, "deploy_web", lambda env, vercel: None)
+    deploy(monkeypatch, "--web", "--project", "the-live-one")
+    assert ["vercel", "link", "--yes", "--project", "the-live-one"] in checkout.calls
+
+
+def test_a_checkout_without_livekit_toml_does_not_create_a_second_agent(checkout, monkeypatch):
+    with pytest.raises(SystemExit) as e:
+        deploy(monkeypatch, "--agent")
+    assert "lk agent config --id CA_live123" in str(e.value) and "--new-agent" in str(e.value)
+    assert not [c for c in checkout.calls if c[1:3] in (["agent", "create"], ["agent", "deploy"])]
+    deploy(monkeypatch, "--agent", "--new-agent")  # asked for: created
+    assert [c for c in checkout.calls if c[1:3] == ["agent", "create"]]
+
+
+def test_a_genuine_first_deploy_still_creates_the_agent(checkout, monkeypatch):
+    checkout.agents["list"] = "No agents found"
+    deploy(monkeypatch, "--agent")
+    assert [c for c in checkout.calls if c[1:3] == ["agent", "create"]]
+
+
+def test_sample_values_from_env_example_are_refused(checkout, monkeypatch):
+    (checkout.root / ".env.example").write_text((ROOT / ".env.example").read_text(encoding="utf-8"), encoding="utf-8")
+    (checkout.root / ".env.local").write_text((ROOT / ".env.example").read_text(encoding="utf-8"), encoding="utf-8")
+    with pytest.raises(SystemExit) as e:
+        deploy(monkeypatch, "--rotate-keys")
+    assert "LIVEKIT_URL" in str(e.value) and "OPENAI_API_KEY" in str(e.value) and "sample value" in str(e.value)
+    assert checkout.calls == []
+
+
+def test_a_stopped_deploy_still_removes_the_agents_secrets(checkout, monkeypatch):
+    """SIGTERM (a closed editor, `kill`) used to end the script at once, leaving the temporary
+    folder with agent-secrets.env behind."""
+    (checkout.root / "livekit.toml").write_text('[agent]\n  id = "CA_live123"\n', encoding="utf-8")
+    handlers: dict = {}
+    monkeypatch.setattr(dc.signal, "signal", lambda sig, fn: handlers.__setitem__(sig, fn))
+    seen: dict = {}
+
+    def stopped_mid_upload(cmd, env, cwd):
+        seen["secrets"] = Path(cmd[cmd.index("--secrets-file") + 1])
+        assert seen["secrets"].exists()
+        handlers[dc.signal.SIGTERM](dc.signal.SIGTERM, None)  # what the signal would do here
+
+    monkeypatch.setattr(dc, "run_lk", stopped_mid_upload)
+    with pytest.raises(SystemExit) as e:
+        deploy(monkeypatch, "--agent")
+    assert e.value.code == 143
+    assert not seen["secrets"].exists() and not seen["secrets"].parent.exists()
+
+
+def test_a_first_deploy_has_no_earlier_key_to_delete_and_lists_what_it_sends(checkout, monkeypatch, capsys):
+    checkout.agents["list"] = ""
+    with open(checkout.root / ".env.local", "a", encoding="utf-8") as f:
+        f.write("EMCEE_TTS_MODEL=eleven_v4_turbo\nEMCEE_TTS_VOICE=iP95p4xoKVk53GoZ742B\nEMCEE_MODE=always\n")
+    deploy(monkeypatch, "--agent")
+    out = capsys.readouterr().out
+    assert "update-secrets" not in out and "earlier deploy" not in out  # nothing on LiveKit Cloud yet
+    sent = [line for line in out.splitlines() if "tuning sent to the agent" in line]
+    assert sent == ["  tuning sent to the agent: EMCEE_MODE=always, EMCEE_TTS_MODEL=cartesia/sonic-3"]
+
+
+@pytest.mark.parametrize("value, warned", [("true", True), ("yes", True), ("1", False), ("0", False)])
+def test_an_odd_open_access_value_is_pointed_out(checkout, monkeypatch, capsys, value, warned):
+    with open(checkout.root / ".env.local", "a", encoding="utf-8") as f:
+        f.write(f"EMCEE_OPEN_ACCESS={value}\n")
+    deploy(monkeypatch, "--links")
+    assert ("neither 1 nor 0" in capsys.readouterr().out) is warned
+
+
+def test_no_doc_or_message_says_to_run_the_deploy_without_a_flag():
+    """With no flag the script only prints its help: every command the docs give names what to deploy."""
+    paths = [ROOT / "README.md", ROOT.parent / "README.md", ROOT / ".env.example", ROOT / "run_show.py",
+             ROOT / "agent.py", ROOT / "stage_server.py", *(ROOT / "web").glob("*.html"),
+             *(ROOT / "web" / "js").glob("*.js"), *(ROOT / "api").glob("*.js"), *(ROOT / "scripts").glob("*.py")]
+    for path in paths:
+        if not path.exists():
+            continue
+        bare = re.findall(r"python3? scripts/deploy_cloud\.py(?![ \t]+--)", path.read_text(encoding="utf-8"))
+        assert not bare, (path.name, bare)

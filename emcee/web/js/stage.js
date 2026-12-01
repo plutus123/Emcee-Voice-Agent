@@ -288,7 +288,7 @@ async function main() {
   requestAnimationFrame(frame);
   state.config = await loadConfig();
   if (!state.config) return;
-  if (state.config.access) keepAccessKey();
+  if (state.config.access === 'stage' || state.config.access === 'operator') keepAccessKey(); // not on open pages
   const ev = state.config.event || {};
   $('event-name').textContent = ev.name || 'Shine-on';
   $('event-tagline').textContent = ev.tagline || '';

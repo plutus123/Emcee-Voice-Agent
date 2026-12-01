@@ -1,9 +1,9 @@
 """One command for show day: runs the Emcee agent worker + the stage server, and keeps them up.
 
-    python run_show.py --fresh --open   # start of the show: forget rehearsal state, open the console
-    python run_show.py                  # (re)start mid-show: Emcee remembers the show so far
-    python run_show.py --dev            # agent in dev mode (verbose logs)
-    python run_show.py --lan            # stage display reachable from other machines (needs EMCEE_ACCESS_KEY)
+    python3 run_show.py --fresh --open   # start of the show: forget rehearsal state, open the console
+    python3 run_show.py                  # (re)start mid-show: Emcee remembers the show so far
+    python3 run_show.py --dev            # agent in dev mode (verbose logs)
+    python3 run_show.py --lan            # stage display reachable from other machines (needs EMCEE_ACCESS_KEY)
 
 * It runs with the project's .venv Python however it was started (`python`, `python3`, a stale
   activation), and stops with the install command if Emcee's packages are missing.
@@ -23,18 +23,27 @@ def _use_project_python() -> None:
     or a stale or missing `source .venv/bin/activate`. Nothing happens where there is no .venv
     (the LiveKit Cloud image) or when this already is that Python."""
     import os
+    import shlex
     import sys
     from pathlib import Path
 
     here = Path(__file__).resolve().parent
-    venv = (here if (here / "cohost").is_dir() else here.parent) / ".venv"
+    root = here if (here / "cohost").is_dir() else here.parent
+    venv = root / ".venv"
     python = venv / "bin" / "python"
     if python.exists() and Path(sys.prefix).resolve() != venv.resolve() and not os.environ.get("EMCEE_REEXEC"):
         os.environ["EMCEE_REEXEC"] = "1"  # once: a broken .venv must not loop
-        os.execv(python, [str(python), str(Path(__file__).resolve()), *sys.argv[1:]])
+        os.environ.pop("PYTHONHOME", None)  # another Python's home: the .venv can't start with it
+        try:
+            os.execv(python, [str(python), str(Path(__file__).resolve()), *sys.argv[1:]])
+        except OSError as e:
+            sys.exit(f"✗ The project's Python can't start ({python}: {e.strerror}). Set it up again, then run "
+                     f"this again:  cd {shlex.quote(str(root))} && python3.12 -m venv --clear .venv && "
+                     ".venv/bin/python -m pip install -r requirements.txt -c constraints.txt")
 
 
-_use_project_python()
+if __name__ == "__main__":  # only when run as a script: importing this file never switches Python
+    _use_project_python()
 # --- end project Python ---
 
 import argparse
@@ -59,9 +68,14 @@ STOP_GRACE_S = 25
 # forever only hides that. One that ran properly at least once is always restarted.
 QUICK_EXIT_S = 20
 QUICK_EXITS_TO_GIVE_UP = 3
-# What the agent worker and the stage server import (pip name -> module).
-PACKAGES = {"python-dotenv": "dotenv", "livekit-agents": "livekit.agents", "livekit-api": "livekit.api",
-            "aiohttp": "aiohttp"}
+# What the agent worker and the stage server import (pip name -> module): requirements.txt.
+PACKAGES = {"python-dotenv": "dotenv", "PyYAML": "yaml", "livekit-agents": "livekit.agents",
+            "livekit-api": "livekit.api", "aiohttp": "aiohttp", "livekit-plugins-openai": "livekit.plugins.openai",
+            "livekit-plugins-silero": "livekit.plugins.silero", "livekit-plugins-elevenlabs": "livekit.plugins.elevenlabs",
+            "livekit-plugins-noise-cancellation": "livekit.plugins.noise_cancellation"}
+# (--clear: also repairs a .venv whose Python link points at a removed Python)
+INSTALL = ("python3.12 -m venv --clear .venv && .venv/bin/python -m pip install -r requirements.txt "
+           "-c constraints.txt")
 
 
 def missing_packages() -> list[str]:
@@ -197,8 +211,7 @@ def main() -> None:
     missing = missing_packages()
     if missing:
         sys.exit(f"✗ Emcee's Python packages are missing ({', '.join(missing)}). Set them up once, then run this "
-                 f"again:  cd {shlex.quote(str(ROOT))} && python3.12 -m venv .venv && "
-                 ".venv/bin/python -m pip install -r requirements.txt")
+                 f"again:  cd {shlex.quote(str(ROOT))} && {INSTALL}")
     if not (ROOT / ".env.local").exists() and not (ROOT / ".env").exists():
         sys.exit("No .env.local found next to run_show.py — copy .env.example and fill in your keys.")
     env = show_env()
@@ -239,9 +252,10 @@ def main() -> None:
                 break
             stop.wait(1)
     finally:
+        agent_up = procs[0].proc is not None and procs[0].proc.poll() is None
         for proc in procs:  # signal first: the terminal may already be gone
             proc.signal_stop()
-        say("\n[supervisor] stopping… (Emcee saves its memory and leaves the room)")
+        say("\n[supervisor] stopping…" + (" (Emcee saves its memory and leaves the room)" if agent_up else ""))
         deadline = time.monotonic() + STOP_GRACE_S
         for proc in procs:
             proc.wait_stopped(deadline)

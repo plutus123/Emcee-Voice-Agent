@@ -93,3 +93,42 @@ async def test_a_missing_key_fails_only_when_elevenlabs_is_the_voice(account, ca
     assert cs.problems == 0 and capsys.readouterr().out == ""
     await cs.check_elevenlabs(eleven())
     assert cs.problems == 1 and "ELEVEN_API_KEY set" in capsys.readouterr().out
+
+
+# -- a LiveKit or OpenAI key missing: FAIL lines and the remaining checks, not a traceback -------
+# (Nothing leaves the machine: every address is a closed local port, and no .env file is loaded.)
+MISSING_KEYS = ("LIVEKIT_URL", "LIVEKIT_API_KEY", "LIVEKIT_API_SECRET", "LIVEKIT_TOKEN", "OPENAI_API_KEY",
+                "OPENAI_ADMIN_KEY", "ELEVEN_API_KEY", "EMCEE_TTS_MODEL")
+
+
+@pytest.fixture
+def no_keys(monkeypatch):
+    for var in MISSING_KEYS:
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setenv("OPENAI_BASE_URL", "http://127.0.0.1:9/v1")  # nothing listens there
+    monkeypatch.setenv("LIVEKIT_INFERENCE_URL", "http://127.0.0.1:9/v1")
+    monkeypatch.setattr(cs, "problems", 0)
+    return monkeypatch
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("missing", ["LIVEKIT_URL", "LIVEKIT_API_KEY", "LIVEKIT_API_SECRET", "OPENAI_API_KEY"])
+async def test_a_missing_key_fails_its_check_instead_of_crashing(no_keys, capsys, missing):
+    for var, value in {"LIVEKIT_URL": "http://127.0.0.1:9", "LIVEKIT_API_KEY": "k",
+                       "LIVEKIT_API_SECRET": "s", "OPENAI_API_KEY": "sk-test"}.items():
+        no_keys.setenv(var, value)
+    no_keys.delenv(missing)
+    settings = Settings.from_env()
+    await cs.check_livekit(settings)  # before: ValueError ("url must be set" / "either token, or api_key ...")
+    await cs.check_openai(settings)  # before: openai.OpenAIError ("Missing credentials ...")
+    out = capsys.readouterr().out
+    assert "FAIL" in out and cs.problems >= 2  # the closed port fails the other check too
+
+
+@pytest.mark.asyncio
+async def test_the_preflight_finishes_in_a_fresh_copy(no_keys, capsys, tmp_path):
+    no_keys.setattr(cs, "ROOT", tmp_path)  # no .env.local / .env here
+    assert await cs.main() == 1  # before: ValueError: url must be set, after the four "FAIL ... set" lines
+    out = capsys.readouterr().out
+    assert "FAIL LIVEKIT_URL set" in out.replace("\033[31m", "").replace("\033[0m", "")
+    assert "problem(s) found." in out and "Silero VAD model" in out  # the later checks ran

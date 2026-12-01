@@ -1,11 +1,20 @@
 // Shared by the Vercel functions in api/ (a file starting with "_" is not a route).
 //
 // Security model of the hosted pages (stage_server.py instead trusts the show laptop itself):
-//   * Nothing secret reaches a browser: the pages only ever get short-lived LiveKit room tokens.
+//   * Nothing secret reaches a browser: the pages only ever get short-lived LiveKit room tokens
+//     (token.js TOKEN_TTL: enough to join; LiveKit renews a connected page's token by itself).
 //   * EMCEE_OPEN_ACCESS=1 (only "1") opens the pages to anyone with the address: no key needed,
-//     and any key a browser still sends is ignored. Anyone can then run the console, steer Emcee
-//     and spend the project's LiveKit / OpenAI / ElevenLabs credit. A stage display stays
-//     watch-only. Any other value, or none, keeps the keys below (README, "Who can open Emcee").
+//     and any key a browser still sends is ignored. Anyone with the address can then
+//       - listen in unseen: the host mic, Emcee's voice and the captions;
+//       - read Emcee's show memory in the room metadata (recent lines, show notes);
+//       - take the console over on purpose (the takeover question only prevents accidents) or
+//         steer Emcee from a control page (a stage display itself is watch-only);
+//       - use up the free ElevenLabs, LiveKit and model allowances before the show.
+//     Open pages only run the show room (EMCEE_ROOM): asking for another room is refused, so they
+//     can't start more cloud Emcees. A laptop-run show in that room is exposed the same way.
+//     Any other value, or none, keeps the keys below. Locking again stops only new connections:
+//     pages already connected stay connected, and a token handed out works until it expires
+//     (README, "Who can open Emcee").
 //   * Locked (the default): EMCEE_OPERATOR_KEY unlocks the operator console: publishing the mixer
 //     input, steering Emcee, choosing a room, summoning the agent. EMCEE_ACCESS_KEY unlocks stage
 //     displays: watch and listen in the show room, nothing else.

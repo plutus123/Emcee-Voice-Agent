@@ -16,5 +16,8 @@ logs/
 node_modules/
 .vercel/
 .vercel
-# This laptop's LiveKit Cloud agent (project subdomain + agent ID); a new checkout creates its own
+# This laptop's LiveKit Cloud agent (project subdomain + agent ID). Another checkout needs it copied
+# (or `lk agent config --id …`): scripts/deploy_cloud.py stops rather than create a second agent.
 livekit.toml
+# Krisp noise-cancellation working folder (written by the agent at run time)
+KMS/

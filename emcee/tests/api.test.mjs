@@ -72,7 +72,8 @@ test('stage key: watch-only token for the show room, no agent dispatch', async (
   assert.equal(c.video.canPublishData, false);
   assert.equal(c.video.canUpdateOwnMetadata, false);
   assert.equal(c.attributes['emcee.role'], 'stage');
-  assert.equal(c.roomConfig, undefined);
+  assert.deepEqual(c.roomConfig.agents ?? [], []); // never brings Emcee...
+  assert.equal(c.roomConfig.departureTimeout, 180); // ...but a room it creates outlives a reload
   assert.equal(r.headers['cache-control'], 'no-store');
 });
 
@@ -95,7 +96,8 @@ test('operator key: mic bridge token that brings Emcee (emcee-cloud) along', asy
   assert.equal(c.video.canUpdateOwnMetadata, false);
   assert.equal(c.attributes['emcee.role'], 'console');
   assert.equal(c.roomConfig.agents[0].agentName, 'emcee-cloud');
-  assert.ok(c.exp - c.nbf <= 2 * 3600 + 5);
+  // 10 minutes: enough to join (LiveKit renews a connected page's token), and a kept token soon expires
+  assert.ok(Math.abs(c.exp - c.nbf - 600) <= 5, String(c.exp - c.nbf));
 });
 
 test('bad input is rejected', async () => {
@@ -166,10 +168,10 @@ test('open pages (EMCEE_OPEN_ACCESS=1): no key needed, and a key a browser still
     assert.equal(cfg.status, 200);
     assert.equal(cfg.json.access, 'open');
     for (const key of [undefined, STAGE, OPERATOR, 'an-old-rotated-key-0123456789']) {
-      const r = await call(token, { key, body: { role: 'console', room: 'rehearsal-1' } });
+      const r = await call(token, { key, body: { role: 'console' } });
       assert.equal(r.status, 200, String(key));
       assert.equal(r.json.identity, 'mic-bridge');
-      assert.equal(r.json.room, 'rehearsal-1');
+      assert.equal(r.json.room, 'shineon-stage');
       const c = claims(r.json.token);
       assert.equal(c.video.canPublish, true);
       assert.equal(c.attributes['emcee.role'], 'console');
@@ -190,9 +192,46 @@ test('open pages: a stage display stays watch-only and never brings Emcee', asyn
     assert.deepEqual(c.video.canPublishSources ?? [], []);
     assert.equal(c.video.canPublishData, false);
     assert.equal(c.video.canUpdateOwnMetadata, false);
-    assert.equal(c.roomConfig, undefined);
+    assert.deepEqual(c.roomConfig.agents ?? [], []);
+    // pinned to the show room, whatever it asks for
+    assert.equal((await call(token, { body: { role: 'stage', room: 'rehearsal-1' } })).json.room, 'shineon-stage');
   });
 });
+
+test('open pages only run the show room: another room is refused, never switched', async () => {
+  await withOpenAccess('1', async () => {
+    for (const role of ['console', 'control']) {
+      const r = await call(token, { body: { role, room: 'rehearsal-1' } });
+      assert.equal(r.status, 403, role);
+      assert.match(r.text, /open pages only run the show room \(shineon-stage\); lock the pages to use another room/);
+      assert.equal((await call(token, { body: { role, room: 'shineon-stage' } })).status, 200, role);
+    }
+    assert.equal((await call(ensureAgent, { body: { room: 'rehearsal-1' } })).status, 403);
+  });
+  // the operator key, on locked pages, still picks any room
+  assert.equal((await call(token, { key: OPERATOR, body: { role: 'console', room: 'rehearsal-1' } })).json.room, 'rehearsal-1');
+});
+
+for (const [label, open, key, role, bringsEmcee] of [
+  ['open stage display', '1', undefined, 'stage', false],
+  ['open console', '1', undefined, 'console', true],
+  ['open control', '1', undefined, 'control', true],
+  ['locked stage key', '', STAGE, 'stage', false],
+  ['locked operator console', '', OPERATOR, 'console', true],
+  ['locked operator key on a stage display', '', OPERATOR, 'stage', false],
+]) {
+  test(`${label}: a room this page creates outlives a drop by 3 min${bringsEmcee ? ' and brings Emcee' : ', without Emcee'}`, async () => {
+    await withOpenAccess(open, async () => {
+      const r = await call(token, { key, body: { role } });
+      assert.equal(r.status, 200);
+      const rc = claims(r.json.token).roomConfig;
+      assert.ok(rc, "no roomConfig: a room this page creates gets LiveKit's 20 s default");
+      assert.equal(rc.departureTimeout, 180);
+      assert.equal(rc.emptyTimeout, 900);
+      assert.deepEqual((rc.agents ?? []).map((a) => a.agentName), bringsEmcee ? ['emcee-cloud'] : []);
+    });
+  });
+}
 
 test('only EMCEE_OPEN_ACCESS=1 opens the pages', async () => {
   for (const value of ['0', 'true', 'yes', 'on', ' ', '11', '']) {
@@ -226,7 +265,7 @@ test('a second console must ask before taking over the one running the show', as
   }
 });
 
-test('open pages: the console can summon Emcee without a key', async () => {
+test('open pages: the console can summon Emcee without a key, into the show room', async () => {
   const { livekit: lk } = await import('../api/ensure-agent.js');
   const saved = { ...lk };
   const made = [];
@@ -234,14 +273,68 @@ test('open pages: the console can summon Emcee without a key', async () => {
   lk.dispatches = () => ({ listDispatch: async () => [], createDispatch: async (room, agent) => made.push([room, agent]) });
   try {
     await withOpenAccess('1', async () => {
-      const r = await call(ensureAgent, { body: { room: 'rehearsal-1' } });
+      const r = await call(ensureAgent, { body: { room: 'shineon-stage' } });
       assert.equal(r.status, 200);
       assert.equal(r.json.dispatched, true);
+      assert.equal((await call(ensureAgent, { body: { room: 'rehearsal-1' } })).status, 403);
     });
-    assert.deepEqual(made, [['rehearsal-1', 'emcee-cloud']]);
+    assert.deepEqual(made, [['shineon-stage', 'emcee-cloud']]);
     assert.equal((await call(ensureAgent, { body: {} })).status, 403); // locked: no key, no summon
   } finally {
     Object.assign(lk, saved);
+  }
+});
+
+test('a summon that LiveKit refuses tells the page nothing about the project', async () => {
+  const { livekit: lk } = await import('../api/ensure-agent.js');
+  const saved = { ...lk };
+  lk.rooms = () => ({
+    listParticipants: async () => {
+      throw new Error('twirp error unauthenticated: project p_secretproject123 over quota');
+    },
+  });
+  try {
+    await withOpenAccess('1', async () => {
+      const r = await call(ensureAgent, { body: {} });
+      assert.equal(r.status, 502);
+      assert.equal(r.json.ok, false);
+      assert.ok(!r.text.includes('p_secretproject123') && !r.text.includes('twirp'), r.text);
+    });
+  } finally {
+    Object.assign(lk, saved);
+  }
+});
+
+test('a console tab takes back its own seat that LiveKit still lists, and is asked about any other', async () => {
+  const seat = 'a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6';
+  try {
+    const first = await call(token, { key: OPERATOR, body: { role: 'console', seat } });
+    assert.equal(first.status, 200);
+    assert.equal(claims(first.json.token).attributes['emcee.seat'], seat);
+    // the tab crashed, or reloaded while the Wi-Fi was down: LiveKit lists its old connection ~20 s
+    inRoom = [{ identity: 'mic-bridge', attributes: { 'emcee.role': 'console', 'emcee.seat': seat } }];
+    assert.equal((await call(token, { key: OPERATOR, body: { role: 'console', seat } })).status, 200);
+    await withOpenAccess('1', async () => {
+      assert.equal((await call(token, { body: { role: 'console', seat } })).status, 200);
+    });
+    // another tab, no seat, or a malformed one: asked first
+    for (const other of [undefined, '', 'b'.repeat(32), 'short', `${seat}!`, 42]) {
+      assert.equal((await call(token, { key: OPERATOR, body: { role: 'console', seat: other } })).status, 409, String(other));
+    }
+    // a console that joined without a seat can never be claimed
+    inRoom = [{ identity: 'mic-bridge', attributes: { 'emcee.role': 'console' } }];
+    assert.equal((await call(token, { key: OPERATOR, body: { role: 'console', seat } })).status, 409);
+    // only the console token carries a seat, and only a well-formed one
+    const control = await call(token, { key: OPERATOR, body: { role: 'control', seat } });
+    assert.equal(claims(control.json.token).attributes['emcee.seat'], undefined);
+    inRoom = [];
+    for (const bad of ['short', `${seat}!`, 'x'.repeat(65), 42, { seat }]) {
+      const r = await call(token, { key: OPERATOR, body: { role: 'console', seat: bad } });
+      assert.equal(r.status, 200, String(bad));
+      assert.equal(claims(r.json.token).attributes['emcee.seat'], undefined, String(bad));
+    }
+  } finally {
+    inRoom = [];
   }
 });
 

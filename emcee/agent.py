@@ -20,18 +20,27 @@ def _use_project_python() -> None:
     or a stale or missing `source .venv/bin/activate`. Nothing happens where there is no .venv
     (the LiveKit Cloud image) or when this already is that Python."""
     import os
+    import shlex
     import sys
     from pathlib import Path
 
     here = Path(__file__).resolve().parent
-    venv = (here if (here / "cohost").is_dir() else here.parent) / ".venv"
+    root = here if (here / "cohost").is_dir() else here.parent
+    venv = root / ".venv"
     python = venv / "bin" / "python"
     if python.exists() and Path(sys.prefix).resolve() != venv.resolve() and not os.environ.get("EMCEE_REEXEC"):
         os.environ["EMCEE_REEXEC"] = "1"  # once: a broken .venv must not loop
-        os.execv(python, [str(python), str(Path(__file__).resolve()), *sys.argv[1:]])
+        os.environ.pop("PYTHONHOME", None)  # another Python's home: the .venv can't start with it
+        try:
+            os.execv(python, [str(python), str(Path(__file__).resolve()), *sys.argv[1:]])
+        except OSError as e:
+            sys.exit(f"✗ The project's Python can't start ({python}: {e.strerror}). Set it up again, then run "
+                     f"this again:  cd {shlex.quote(str(root))} && python3.12 -m venv --clear .venv && "
+                     ".venv/bin/python -m pip install -r requirements.txt -c constraints.txt")
 
 
-_use_project_python()
+if __name__ == "__main__":  # only when run as a script: importing this file never switches Python
+    _use_project_python()
 # --- end project Python ---
 
 import logging
@@ -59,7 +68,7 @@ logger = logging.getLogger("emcee")
 settings = Settings.from_env()
 
 # One show per machine: never refuse a job because the machine looks busy, keep one process warm.
-# Drain: 5 s on the laptop (Ctrl+C saves Emcee's memory and leaves at once); the cloud image sets
+# Drain: 5 s on the laptop (Ctrl+C saves Emcee's memory and leaves, in about 10 s all told); the cloud image sets
 # EMCEE_DRAIN_TIMEOUT=3600 so a redeploy lets a running show finish.
 server = AgentServer(num_idle_processes=1, load_threshold=math.inf, drain_timeout=settings.drain_timeout_s)
 

@@ -3,3 +3,10 @@
 .DS_Store
 # Voice samples used to choose the voice (binary, kept local)
 voice-samples/
+# Second line of defence (emcee/.gitignore is the first): keys, deploy links, test caches, anywhere
+*.env
+.env*
+!.env.example
+**/.vercel/
+**/livekit.toml
+.pytest_cache/

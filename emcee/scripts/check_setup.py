@@ -16,18 +16,27 @@ def _use_project_python() -> None:
     or a stale or missing `source .venv/bin/activate`. Nothing happens where there is no .venv
     (the LiveKit Cloud image) or when this already is that Python."""
     import os
+    import shlex
     import sys
     from pathlib import Path
 
     here = Path(__file__).resolve().parent
-    venv = (here if (here / "cohost").is_dir() else here.parent) / ".venv"
+    root = here if (here / "cohost").is_dir() else here.parent
+    venv = root / ".venv"
     python = venv / "bin" / "python"
     if python.exists() and Path(sys.prefix).resolve() != venv.resolve() and not os.environ.get("EMCEE_REEXEC"):
         os.environ["EMCEE_REEXEC"] = "1"  # once: a broken .venv must not loop
-        os.execv(python, [str(python), str(Path(__file__).resolve()), *sys.argv[1:]])
+        os.environ.pop("PYTHONHOME", None)  # another Python's home: the .venv can't start with it
+        try:
+            os.execv(python, [str(python), str(Path(__file__).resolve()), *sys.argv[1:]])
+        except OSError as e:
+            sys.exit(f"✗ The project's Python can't start ({python}: {e.strerror}). Set it up again, then run "
+                     f"this again:  cd {shlex.quote(str(root))} && python3.12 -m venv --clear .venv && "
+                     ".venv/bin/python -m pip install -r requirements.txt -c constraints.txt")
 
 
-_use_project_python()
+if __name__ == "__main__":  # only when run as a script: importing this file never switches Python
+    _use_project_python()
 # --- end project Python ---
 
 import asyncio
@@ -58,8 +67,9 @@ async def check_livekit(settings: Settings) -> None:
     from livekit import api
 
     t = time.monotonic()
-    lk = api.LiveKitAPI()
+    lk = None
     try:
+        lk = api.LiveKitAPI()  # raises when LIVEKIT_URL, _API_KEY or _API_SECRET is missing: a FAIL line
         rooms = await lk.room.list_rooms(api.ListRoomsRequest())
         report(OK, "LiveKit Cloud credentials", f"{len(rooms.rooms)} active room(s), {1000 * (time.monotonic() - t):.0f} ms")
         live = [r for r in rooms.rooms if r.name == settings.room]
@@ -71,7 +81,8 @@ async def check_livekit(settings: Settings) -> None:
     except Exception as e:  # noqa: BLE001
         report(FAIL, "LiveKit Cloud credentials", f"{type(e).__name__}: {e}")
     finally:
-        await lk.aclose()
+        if lk is not None:
+            await lk.aclose()
 
 
 async def check_openai(settings: Settings) -> None:
@@ -82,7 +93,11 @@ async def check_openai(settings: Settings) -> None:
     models = [settings.llm_model, settings.stt_model, settings.tts_model]
     if settings.fallbacks:
         models += [OPENAI_STT_FALLBACK, OPENAI_TTS_FALLBACK]
-    client = openai.AsyncOpenAI(max_retries=0, timeout=15)
+    try:
+        client = openai.AsyncOpenAI(max_retries=0, timeout=15)
+    except Exception as e:  # noqa: BLE001 - no OPENAI_API_KEY: a FAIL line, not a traceback
+        report(FAIL, "OpenAI", f"{type(e).__name__}: {str(e)[:120]}")
+        return
     # "provider/model" = LiveKit Inference, "eleven_*" = ElevenLabs (check_elevenlabs)
     for model in dict.fromkeys(m for m in models if "/" not in m and not m.startswith("eleven_")):
         try:

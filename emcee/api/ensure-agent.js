@@ -1,5 +1,6 @@
 // POST /api/ensure-agent {room?}: dispatch Emcee (LiveKit Cloud agent) into the room unless an
-// agent is already there or a dispatch is still on its way. Operator key only (or open pages).
+// agent is already there or a dispatch is still on its way. Operator key only, or open pages,
+// which may summon Emcee into the show room (EMCEE_ROOM) only.
 
 import { JobStatus, ParticipantInfo_Kind } from '@livekit/protocol';
 import { AgentDispatchClient, RoomServiceClient } from 'livekit-server-sdk';
@@ -24,8 +25,12 @@ export function ageMs(ts, now = Date.now()) {
 
 export default route(['POST'], async (req) => {
   const s = settings();
-  if (!canOperate(requireAccess(req, s))) throw new HttpError(403, 'only the operator console can summon Emcee');
+  const access = requireAccess(req, s);
+  if (!canOperate(access)) throw new HttpError(403, 'only the operator console can summon Emcee');
   const room = roomName(jsonBody(req).room, s.room);
+  if (access === 'open' && room !== s.room) {
+    throw new HttpError(403, `open pages only run the show room (${s.room}); lock the pages to use another room`);
+  }
   const host = s.lkUrl.replace(/^ws(s?):\/\//, 'http$1://');
   try {
     const participants = await livekit.rooms(host, s).listParticipants(room);
@@ -46,7 +51,8 @@ export default route(['POST'], async (req) => {
     await dispatch.createDispatch(room, s.agentName);
     return { ok: true, agent_present: false, dispatched: true };
   } catch (err) {
-    console.warn('[emcee api] ensure-agent failed:', err?.message);
-    throw new HttpError(502, { ok: false, error: `${err?.name || 'Error'}: ${err?.message || err}` });
+    // the detail stays in the server log: it can name the LiveKit project, and open pages are anonymous
+    console.warn('[emcee api] ensure-agent failed:', err?.name, err?.message);
+    throw new HttpError(502, { ok: false, error: 'LiveKit did not take the request to start Emcee; try again' });
   }
 });

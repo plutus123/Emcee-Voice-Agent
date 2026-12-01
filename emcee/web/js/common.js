@@ -81,6 +81,22 @@ export function keepAccessKey() {
   }
 }
 
+/** This tab's console seat: a random id kept for the life of the tab (sessionStorage survives a
+ * reload, also of a crashed tab, but not a new tab). The hosted API lets a console take back a
+ * seat its own tab still holds: LiveKit lists a crashed or cut-off console for about 20 s. */
+function tabSeat() {
+  try {
+    let seat = sessionStorage.getItem('emcee.seat');
+    if (!seat) {
+      seat = Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) => b.toString(16).padStart(2, '0')).join('');
+      sessionStorage.setItem('emcee.seat', seat);
+    }
+    return seat;
+  } catch {
+    return ''; // storage blocked: this tab is asked like any other console
+  }
+}
+
 /** GET (no body) or POST JSON to the stage server / hosted API, with the access key if any. */
 export async function api(path, body) {
   const headers = { 'Content-Type': 'application/json' };
@@ -161,7 +177,8 @@ export const store = {
  * A console that finds another console already running the show (the hosted API answers 409:
  * both would join as the mic bridge, and LiveKit drops the older one) asks
  * `confirmTakeover()` first, and joins only on a clear yes. Once it has joined, the seat is its
- * own: rejoining after a drop never asks again.
+ * own: rejoining after a drop never asks again, and neither does a reload of the same tab (its
+ * `seat` id matches the connection LiveKit may still list for about 20 s).
  */
 export class ShowConnection {
   constructor({ role, room: roomName, roomOptions = {}, connectOptions = {}, setup, onConnected, onStatus, confirmTakeover }) {
@@ -201,6 +218,7 @@ export class ShowConnection {
     let room;
     try {
       const request = { role: this.role, room: this.roomName };
+      if (this.role === 'console') request.seat = tabSeat();
       if (this.takeover) request.takeover = true;
       const { url, token } = await api('/api/token', request);
       room = new Room({

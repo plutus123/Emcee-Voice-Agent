@@ -478,6 +478,7 @@ class VoiceChain(tts.FallbackAdapter):
         self._deferred_probes: dict[int, Callable[[], None]] = {}
         self._checks: dict[int, asyncio.Future[Any]] = {}  # account checks in flight, by voice
         self._held: set[int] = set()  # voices whose probe succeeded, kept out until _release_held()
+        self._closing = False  # aclose() started: nothing comes back any more (LiveKit's _closed is set last)
         self._out_handlers: list[tuple[tts.TTS, Callable[..., None]]] = []
         self.on("tts_availability_changed", self._on_availability_changed)
         for voice in voices:
@@ -515,7 +516,9 @@ class VoiceChain(tts.FallbackAdapter):
         if not ev.available:
             return True
         index = self._tts_instances.index(ev.tts)
-        if getattr(ev.tts, "out_for_show", ""):  # e.g. a probe whose stream ended as the voice closed
+        # out for the show (e.g. a probe whose stream ended as the voice closed), or the voices are
+        # being closed (a probe that succeeds while aclose() waits for the account checks)
+        if getattr(ev.tts, "out_for_show", "") or self._closing:
             self._status[index].available = False
             return False
         if self._lines or index in self._checks:
@@ -531,15 +534,15 @@ class VoiceChain(tts.FallbackAdapter):
             if self._lines or index in self._checks:
                 continue
             self._held.discard(index)
-            if not self._closed:  # a voice out for the show by now stays out (_announce)
+            if not (self._closed or self._closing):  # a voice out for the show by now stays out (_announce)
                 self._status[index].available = True
                 self.emit("tts_availability_changed",
                           AvailabilityChangedEvent(tts=self._tts_instances[index], available=True))
 
     def _wants_probe(self, voice: tts.TTS) -> bool:
         index = self._tts_instances.index(voice)
-        return not (self._closed or getattr(voice, "out_for_show", "") or self._status[index].available
-                    or index in self._held)
+        return not (self._closed or self._closing or getattr(voice, "out_for_show", "")
+                    or self._status[index].available or index in self._held)
 
     def _probe_after_line(self, voice: tts.TTS, probe: Callable[[], None]) -> bool:
         if not self._lines:
@@ -549,7 +552,7 @@ class VoiceChain(tts.FallbackAdapter):
 
     def _on_availability_changed(self, ev: Any) -> None:
         voice = ev.tts
-        if ev.available or self._closed or not isinstance(voice, ElevenLabsVoice) or voice.out_for_show:
+        if ev.available or self._closed or self._closing or not isinstance(voice, ElevenLabsVoice) or voice.out_for_show:
             return
         index = self._tts_instances.index(voice)
         if index in self._checks:
@@ -578,6 +581,7 @@ class VoiceChain(tts.FallbackAdapter):
         self.emit("voice_out_for_show", VoiceOutForShow(tts=voice, reason=reason))
 
     async def aclose(self) -> None:
+        self._closing = True  # first: a probe or check that ends during the awaits below changes nothing
         self._held.clear()
         for task in list(self._checks.values()):
             await utils.aio.cancel_and_wait(task)

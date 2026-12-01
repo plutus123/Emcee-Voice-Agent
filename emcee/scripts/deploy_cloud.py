@@ -2,13 +2,15 @@
 
 Run from the emcee folder (~/Desktop/Voice_Agent/emcee):
 
-    python3 scripts/deploy_cloud.py               # both (the first run creates everything)
+    python3 scripts/deploy_cloud.py --all         # both (the first run creates everything)
     python3 scripts/deploy_cloud.py --agent       # agent only: after editing cohost/, event.yaml (persona,
                                                   # voice, facts), EMCEE_* tuning or ELEVEN_API_KEY in .env.local
     python3 scripts/deploy_cloud.py --web         # web app only: after editing web/, api/ or the lineup
     python3 scripts/deploy_cloud.py --links       # print the console + stage links (with their keys, unless
                                                   # the pages are open: EMCEE_OPEN_ACCESS=1)
     python3 scripts/deploy_cloud.py --rotate-keys # new access keys, then redeploys the web app
+
+With no flag it only prints this help: deploying always takes an explicit --all, --agent or --web.
 
 Needs emcee/.env.local (LIVEKIT_URL / LIVEKIT_API_KEY / LIVEKIT_API_SECRET / OPENAI_API_KEY, and
 ELEVEN_API_KEY for the ElevenLabs voice), the LiveKit CLI `lk` (brew install livekit-cli; it uses
@@ -19,7 +21,10 @@ EMCEE_ACCESS_KEY (stage displays: watch-only). EMCEE_OPEN_ACCESS=1 in .env.local
 to anyone with the address instead; the keys stay, so removing that line and running --web locks
 them again (README → "Who can open Emcee"). The first run also creates the LiveKit Cloud agent
 (writes livekit.toml) and the Vercel project (default name "shineon-emcee"; later runs use the
-project linked in .vercel/). The agent gets the agent-tuning EMCEE_* values from .env.local
+project linked in .vercel/). Both files are git-ignored, so deploying from another checkout needs
+them copied along with .env.local: without them this script stops rather than create a second
+agent or site beside the live ones (it says how to link the existing ones; --new-agent and
+--project <name> override). The agent gets the agent-tuning EMCEE_* values from .env.local
 (listed when deploying); laptop-only ones (paths, ports, names, keys) never leave this machine.
 Where things run and why: README → "Cloud deployment".
 """
@@ -32,18 +37,27 @@ def _use_project_python() -> None:
     or a stale or missing `source .venv/bin/activate`. Nothing happens where there is no .venv
     (the LiveKit Cloud image) or when this already is that Python."""
     import os
+    import shlex
     import sys
     from pathlib import Path
 
     here = Path(__file__).resolve().parent
-    venv = (here if (here / "cohost").is_dir() else here.parent) / ".venv"
+    root = here if (here / "cohost").is_dir() else here.parent
+    venv = root / ".venv"
     python = venv / "bin" / "python"
     if python.exists() and Path(sys.prefix).resolve() != venv.resolve() and not os.environ.get("EMCEE_REEXEC"):
         os.environ["EMCEE_REEXEC"] = "1"  # once: a broken .venv must not loop
-        os.execv(python, [str(python), str(Path(__file__).resolve()), *sys.argv[1:]])
+        os.environ.pop("PYTHONHOME", None)  # another Python's home: the .venv can't start with it
+        try:
+            os.execv(python, [str(python), str(Path(__file__).resolve()), *sys.argv[1:]])
+        except OSError as e:
+            sys.exit(f"✗ The project's Python can't start ({python}: {e.strerror}). Set it up again, then run "
+                     f"this again:  cd {shlex.quote(str(root))} && python3.12 -m venv --clear .venv && "
+                     ".venv/bin/python -m pip install -r requirements.txt -c constraints.txt")
 
 
-_use_project_python()
+if __name__ == "__main__":  # only when run as a script: importing this file never switches Python
+    _use_project_python()
 # --- end project Python ---
 
 import argparse
@@ -133,6 +147,12 @@ def load_env() -> dict[str, str]:
     missing = [k for k in REQUIRED if not env.get(k)]
     if missing:
         die(f"missing in .env.local: {', '.join(missing)}")
+    example = ROOT / ".env.example"
+    examples = {k: (v or "").strip() for k, v in dotenv_values(example).items()} if example.exists() else {}
+    placeholders = [k for k in REQUIRED if examples.get(k) and env[k] == examples[k]]
+    if placeholders:  # never send .env.example's sample values to Vercel or LiveKit Cloud
+        die(f"still the sample value from .env.example in .env.local: {', '.join(placeholders)} "
+            "(put your own keys there first)")
     return env
 
 
@@ -247,34 +267,36 @@ def run_lk(cmd: list[str], env: dict[str, str], cwd: Path) -> None:
     seen, answered, aborted = b"", 0, ""
     last_output = time.monotonic()
     deadline = time.monotonic() + 20 * 60
-    while p.poll() is None:
-        if time.monotonic() > deadline:
-            aborted = "lk took longer than 20 minutes"
-            break
-        ready, _, _ = select.select([p.stdout], [], [], 0.5)
-        if ready:
-            chunk = os.read(p.stdout.fileno(), 65536)
-            if not chunk:
+    try:
+        while p.poll() is None:
+            if time.monotonic() > deadline:
+                aborted = "lk took longer than 20 minutes"
                 break
-            text = _ANSI.sub(b"", chunk)
-            sys.stdout.write(text.decode("utf-8", "replace"))
-            sys.stdout.flush()
-            seen = (seen + text)[-4000:]
-            last_output = time.monotonic()
-        if b"Select another" in seen and b"y Yes" in seen:
-            if answered >= 3:
-                aborted = "lk keeps asking to confirm the project; run it in a terminal"
+            ready, _, _ = select.select([p.stdout], [], [], 0.5)
+            if ready:
+                chunk = os.read(p.stdout.fileno(), 65536)
+                if not chunk:
+                    break
+                text = _ANSI.sub(b"", chunk)
+                sys.stdout.write(text.decode("utf-8", "replace"))
+                sys.stdout.flush()
+                seen = (seen + text)[-4000:]
+                last_output = time.monotonic()
+            if b"Select another" in seen and b"y Yes" in seen:
+                if answered >= 3:
+                    aborted = "lk keeps asking to confirm the project; run it in a terminal"
+                    break
+                p.stdin.write(b"y")
+                p.stdin.flush()
+                answered, seen = answered + 1, b""
+            elif _PROMPT_HELP.search(seen) and time.monotonic() - last_output > 2.0:
+                # a question that is not the project confirmation, and lk is waiting on it
+                aborted = "lk asked a question this script does not answer; run the deploy in a terminal"
                 break
-            p.stdin.write(b"y")
-            p.stdin.flush()
-            answered, seen = answered + 1, b""
-        elif _PROMPT_HELP.search(seen) and time.monotonic() - last_output > 2.0:
-            # a question that is not the project confirmation, and lk is waiting on it
-            aborted = "lk asked a question this script does not answer; run the deploy in a terminal"
-            break
-    if p.poll() is None:
-        with contextlib.suppress(ProcessLookupError, PermissionError):  # already gone
-            os.killpg(p.pid, signal.SIGTERM)
+    finally:  # also when this script is stopped (Ctrl+C, SIGTERM): lk must not run on unattended
+        if p.poll() is None:
+            with contextlib.suppress(ProcessLookupError, PermissionError):  # already gone
+                os.killpg(p.pid, signal.SIGTERM)
     code = p.wait()
     if aborted or code != 0:
         die(aborted or f"lk {' '.join(cmd[1:3])} failed (exit {code})")
@@ -299,6 +321,21 @@ def replace_secrets_command(names: list[str]) -> str:
             f'lk agent update-secrets --overwrite --secrets-file <(printf "{fmt}" {values}))')
 
 
+def refuse_second_agent(lk: str, env: dict[str, str]) -> None:
+    """livekit.toml is git-ignored, so another checkout has none. Stop before anything changes
+    instead of creating a second agent beside the one this LiveKit project already runs (both
+    would answer the "emcee-cloud" dispatches)."""
+    if (ROOT / "livekit.toml").exists():
+        return
+    lk_env = {**os.environ, **{k: env[k] for k in ("LIVEKIT_URL", "LIVEKIT_API_KEY", "LIVEKIT_API_SECRET")}}
+    ids = sorted(set(re.findall(r"\bCA_[A-Za-z0-9]+", run([lk, "agent", "list"], env=lk_env, capture=True))))
+    if ids:
+        die(f"there is no livekit.toml here, but this LiveKit project already runs agent {', '.join(ids)}.\n"
+            "  Copy livekit.toml from the folder you deployed from, or link this folder to that agent:\n"
+            f"    cd {shlex.quote(str(ROOT))} && (set -a; . ./.env.local; set +a; lk agent config --id {ids[0]})\n"
+            "  then run this again. To create another agent anyway, add --new-agent.")
+
+
 def deploy_agent(env: dict[str, str], region: str) -> None:
     lk = tool("lk", "brew install livekit-cli")
     lk_env = {**os.environ, **{k: env[k] for k in ("LIVEKIT_URL", "LIVEKIT_API_KEY", "LIVEKIT_API_SECRET")}}
@@ -307,8 +344,6 @@ def deploy_agent(env: dict[str, str], region: str) -> None:
          f"({'region ' + region + ', ' if first else ''}build takes a few minutes)…")
     knobs = cloud_settings(env)
     keys = agent_secrets(env)
-    print("  tuning from .env.local: " + (", ".join(f"{k}={v}" for k, v in knobs.items()) or "none (defaults)"))
-    print("  agent secrets: " + ", ".join(keys) + " (values not shown)")
     chosen = knobs.get("EMCEE_TTS_MODEL", "")
     if "ELEVEN_API_KEY" not in keys and (not chosen or chosen.startswith("eleven_")):
         # A deploy only adds or updates the agent's secrets on LiveKit Cloud: an ELEVEN_API_KEY sent
@@ -319,10 +354,13 @@ def deploy_agent(env: dict[str, str], region: str) -> None:
             knobs.pop("EMCEE_TTS_VOICE", None)
         knobs["EMCEE_TTS_MODEL"] = CARTESIA_MODEL
         print(f"  no ELEVEN_API_KEY: the agent speaks with Cartesia (EMCEE_TTS_MODEL={CARTESIA_MODEL}"
-              + (f" instead of {chosen}" if chosen else "") + "). An ElevenLabs key sent by an earlier "
-              "deploy stays in the agent's secrets on LiveKit Cloud, unused. To delete it, run this in "
-              "Terminal (it restarts the agent, so not during the show; lk asks you to confirm):\n"
-              f"    {replace_secrets_command(list(keys))}")
+              + (f" instead of {chosen}" if chosen else "") + ")."
+              + ("" if first else " An ElevenLabs key sent by an earlier deploy stays in the agent's secrets on "
+                 "LiveKit Cloud, unused. To delete it, run this in Terminal (it restarts the agent, so not "
+                 "during the show; lk asks you to confirm):\n"
+                 f"    {replace_secrets_command(list(keys))}"))
+    print("  tuning sent to the agent: " + (", ".join(f"{k}={v}" for k, v in knobs.items()) or "none (defaults)"))
+    print("  agent secrets: " + ", ".join(keys) + " (values not shown)")
     with tempfile.TemporaryDirectory(prefix="emcee-agent-") as tmp:
         build = Path(tmp) / "agent"  # the build context: only AGENT_FILES (+ the tuning)
         build.mkdir()
@@ -380,8 +418,22 @@ def site_address(output: str) -> str | None:
     return urls[0] if urls else None
 
 
-def link_project(vercel: str, project: str) -> None:
+def check_vercel_link(env: dict[str, str], project: str | None) -> None:
+    """.vercel/ is git-ignored, so another checkout has none, and `vercel link --yes` creates any
+    project it doesn't find: the default name would put the pages on a second site and leave the
+    one at EMCEE_WEB_URL running as it is (open or locked). Stop before anything changes."""
+    if (ROOT / ".vercel" / "project.json").exists() or project or not env.get("EMCEE_WEB_URL"):
+        return
+    die(f".vercel/ (this folder's link to its Vercel project) is missing, but .env.local says the pages "
+        f"are live at {env['EMCEE_WEB_URL']}.\n"
+        "  Copy .vercel/ from the folder you deployed from, or name that site's Vercel project:\n"
+        "    python3 scripts/deploy_cloud.py --web --project <its name in the Vercel dashboard>\n"
+        "  To start a new site instead, delete EMCEE_WEB_URL from .env.local.")
+
+
+def link_project(vercel: str, project: str | None) -> None:
     if not (ROOT / ".vercel" / "project.json").exists():
+        project = project or DEFAULT_PROJECT
         step(f"Linking this folder to the Vercel project '{project}' (created if new)…")
         with env_file_guard():
             run([vercel, "link", "--yes", "--project", project])
@@ -437,6 +489,13 @@ def open_access(env: dict[str, str]) -> bool:
     return env.get("EMCEE_OPEN_ACCESS", "").strip() == "1"
 
 
+def warn_odd_open_access(env: dict[str, str]) -> None:
+    value = env.get("EMCEE_OPEN_ACCESS", "").strip()
+    if value not in ("", "0", "1"):
+        print(f"\n⚠ EMCEE_OPEN_ACCESS={value} in .env.local is neither 1 nor 0, so the pages stay locked "
+              "(only 1 opens them).")
+
+
 def print_links(env: dict[str, str], *, reveal: bool) -> None:
     site = env.get("EMCEE_WEB_URL")
     if not site:
@@ -469,26 +528,41 @@ def print_links(env: dict[str, str], *, reveal: bool) -> None:
 
 
 def main() -> None:
+    # A stopped deploy (SIGTERM) still runs its clean-up: the temporary folder holding the
+    # agent's secrets file is removed, as on Ctrl+C.
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--all", action="store_true", help="deploy both: the agent to LiveKit Cloud and the web app to Vercel")
     p.add_argument("--agent", action="store_true", help="deploy the agent to LiveKit Cloud")
     p.add_argument("--web", action="store_true", help="deploy the web app to Vercel")
     p.add_argument("--links", action="store_true",
                    help="print the console and stage links (with their keys, unless EMCEE_OPEN_ACCESS=1)")
     p.add_argument("--rotate-keys", action="store_true", help="replace both access keys and redeploy the web app")
     p.add_argument("--region", default=DEFAULT_REGION, help="LiveKit Cloud region for a NEW agent: us-east | eu-central | ap-south")
-    p.add_argument("--project", default=DEFAULT_PROJECT, help="Vercel project name (first deploy only, before .vercel/ exists)")
+    p.add_argument("--new-agent", action="store_true",
+                   help="create an agent although there is no livekit.toml and the LiveKit project already has one")
+    p.add_argument("--project", help="Vercel project to link when .vercel/ is missing (an existing one is linked, "
+                   f"a new one created; the first deploy's default: {DEFAULT_PROJECT})")
     args = p.parse_args()
+    if not (args.all or args.agent or args.web or args.links or args.rotate_keys):
+        p.print_help(sys.stderr)
+        die("nothing to do: choose --all (agent and web app), --agent, --web, --links or --rotate-keys")
 
     env = load_env()
-    if args.links and not (args.agent or args.web or args.rotate_keys):
+    agent = args.agent or args.all
+    web = args.web or args.rotate_keys or args.all
+    if web or args.links:
+        warn_odd_open_access(env)
+    if args.links and not (agent or web):
         print_links(env, reveal=True)
         return
-    both = not (args.agent or args.web or args.rotate_keys)
-    agent = args.agent or both
-    web = args.web or args.rotate_keys or both
+    if web:
+        check_vercel_link(env, args.project)
     # check the tools first: nothing is changed or built if a deploy can't finish
     if agent:
-        tool("lk", "brew install livekit-cli")
+        lk = tool("lk", "brew install livekit-cli")
+        if not args.new_agent:
+            refuse_second_agent(lk, env)
     vercel = vercel_ready() if web else ""
     if web:
         link_project(vercel, args.project)

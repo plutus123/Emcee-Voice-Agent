@@ -4,10 +4,10 @@ It joins a room as the mic bridge, "speaks" scripted host lines (OpenAI TTS audi
 microphone track), and checks after each line whether Emcee replied or correctly stayed quiet.
 
     # terminal 1
-    python agent.py dev
+    python3 agent.py dev
     # terminal 2
-    python scripts/simulate_host.py                  # default scenario, fresh test room
-    python scripts/simulate_host.py --bleed 0.35     # also feed Emcee's own voice back into the "mic"
+    python3 scripts/simulate_host.py                 # default scenario, fresh test room
+    python3 scripts/simulate_host.py --bleed 0.35    # also feed Emcee's own voice back into the "mic"
 
 --bleed mixes Emcee's audio back into the published mic at the given gain with ~120 ms delay, like a
 PA speaker bleeding into the stage mic; Emcee must neither reply to itself nor cut itself off.
@@ -22,18 +22,27 @@ def _use_project_python() -> None:
     or a stale or missing `source .venv/bin/activate`. Nothing happens where there is no .venv
     (the LiveKit Cloud image) or when this already is that Python."""
     import os
+    import shlex
     import sys
     from pathlib import Path
 
     here = Path(__file__).resolve().parent
-    venv = (here if (here / "cohost").is_dir() else here.parent) / ".venv"
+    root = here if (here / "cohost").is_dir() else here.parent
+    venv = root / ".venv"
     python = venv / "bin" / "python"
     if python.exists() and Path(sys.prefix).resolve() != venv.resolve() and not os.environ.get("EMCEE_REEXEC"):
         os.environ["EMCEE_REEXEC"] = "1"  # once: a broken .venv must not loop
-        os.execv(python, [str(python), str(Path(__file__).resolve()), *sys.argv[1:]])
+        os.environ.pop("PYTHONHOME", None)  # another Python's home: the .venv can't start with it
+        try:
+            os.execv(python, [str(python), str(Path(__file__).resolve()), *sys.argv[1:]])
+        except OSError as e:
+            sys.exit(f"✗ The project's Python can't start ({python}: {e.strerror}). Set it up again, then run "
+                     f"this again:  cd {shlex.quote(str(root))} && python3.12 -m venv --clear .venv && "
+                     ".venv/bin/python -m pip install -r requirements.txt -c constraints.txt")
 
 
-_use_project_python()
+if __name__ == "__main__":  # only when run as a script: importing this file never switches Python
+    _use_project_python()
 # --- end project Python ---
 
 import argparse
@@ -143,7 +152,8 @@ class Sim:
             .with_attributes({"emcee.role": "console"})
             .with_grants(api.VideoGrants(room_join=True, room=self.args.room, can_publish=True,
                                          can_subscribe=True, can_publish_data=True))
-            .with_room_config(api.RoomConfiguration(agents=[api.RoomAgentDispatch(agent_name=self.settings.agent_name)]))
+            .with_room_config(api.RoomConfiguration(agents=[api.RoomAgentDispatch(agent_name=self.settings.agent_name)],
+                                                    departure_timeout=180, empty_timeout=900))
             .to_jwt()
         )
 

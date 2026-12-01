@@ -1,7 +1,7 @@
 """Shine-on stage server: serves the operator console + stage display and mints LiveKit tokens.
 
-    python stage_server.py                 # http://127.0.0.1:8080  (this laptop only)
-    python stage_server.py --lan           # stage display reachable from other machines on the
+    python3 stage_server.py                # http://127.0.0.1:8080  (this laptop only)
+    python3 stage_server.py --lan          # stage display reachable from other machines on the
                                            # venue LAN; needs EMCEE_ACCESS_KEY, URL ?key=<it>
 
 Pages
@@ -24,18 +24,27 @@ def _use_project_python() -> None:
     or a stale or missing `source .venv/bin/activate`. Nothing happens where there is no .venv
     (the LiveKit Cloud image) or when this already is that Python."""
     import os
+    import shlex
     import sys
     from pathlib import Path
 
     here = Path(__file__).resolve().parent
-    venv = (here if (here / "cohost").is_dir() else here.parent) / ".venv"
+    root = here if (here / "cohost").is_dir() else here.parent
+    venv = root / ".venv"
     python = venv / "bin" / "python"
     if python.exists() and Path(sys.prefix).resolve() != venv.resolve() and not os.environ.get("EMCEE_REEXEC"):
         os.environ["EMCEE_REEXEC"] = "1"  # once: a broken .venv must not loop
-        os.execv(python, [str(python), str(Path(__file__).resolve()), *sys.argv[1:]])
+        os.environ.pop("PYTHONHOME", None)  # another Python's home: the .venv can't start with it
+        try:
+            os.execv(python, [str(python), str(Path(__file__).resolve()), *sys.argv[1:]])
+        except OSError as e:
+            sys.exit(f"✗ The project's Python can't start ({python}: {e.strerror}). Set it up again, then run "
+                     f"this again:  cd {shlex.quote(str(root))} && python3.12 -m venv --clear .venv && "
+                     ".venv/bin/python -m pip install -r requirements.txt -c constraints.txt")
 
 
-_use_project_python()
+if __name__ == "__main__":  # only when run as a script: importing this file never switches Python
+    _use_project_python()
 # --- end project Python ---
 
 import argparse
@@ -222,17 +231,17 @@ class StageServer:
             .with_ttl(timedelta(hours=12))
             .with_grants(grants)
         )
-        if local:
-            # Pages on this laptop carry the same room config: whichever one creates the room
-            # brings Emcee along (LiveKit applies it only when a join creates the room). If a LAN
-            # display creates the room first, the console's auto-summon brings Emcee in.
-            tok = tok.with_room_config(
-                api.RoomConfiguration(
-                    agents=[api.RoomAgentDispatch(agent_name=self.settings.agent_name)],
-                    departure_timeout=180,  # survive a console reload or a short Wi-Fi drop
-                    empty_timeout=900,
-                )
+        # LiveKit applies a room config only when a join creates the room, so every page carries the
+        # timeouts (a room a LAN display created first would close ~20 s after the last page left).
+        # Pages on this laptop also bring Emcee along; if a LAN display creates the room first, the
+        # console's auto-summon brings Emcee in.
+        tok = tok.with_room_config(
+            api.RoomConfiguration(
+                agents=[api.RoomAgentDispatch(agent_name=self.settings.agent_name)] if local else [],
+                departure_timeout=180,  # survive a console reload or a short Wi-Fi drop
+                empty_timeout=900,
             )
+        )
         return web.json_response({"url": self.lk_url, "token": tok.to_jwt(), "identity": identity, "room": room})
 
     async def ensure_agent(self, request: web.Request) -> web.Response:

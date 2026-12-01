@@ -46,7 +46,8 @@ class FakeElevenLabs:
         self.refuse_handshake = False
         self.drop_on = ""  # drop the socket once, on the first sentence containing this
         self.close_delay = 0.2  # a refused key: the error at once, the close this much later
-        self.close_at_once = False  # accept every socket, then close it at once (the key is fine)
+        self.close_at_once = False  # accept every socket, then close it at once (the key is fine)...
+        self.keep_open: set[int] = set()  # ...except these (1 = the first connection), which stay open
         self.slow: dict[str, float] = {}  # a sentence containing the key is answered this much later
         self.account_delay = 0.0  # GET /v1/user/subscription answers this much later...
         self.account_status = 200  # ...with this status (e.g. 503: the account can't be read)
@@ -99,7 +100,7 @@ class FakeElevenLabs:
                 await asyncio.sleep(self.close_delay)
                 await ws.close(code=1008)
                 return ws
-            if self.close_at_once:
+            if self.close_at_once and self.connects not in self.keep_open:
                 await ws.close()
                 return ws
             async for msg in ws:
@@ -447,3 +448,98 @@ def test_probe_text_is_a_few_whole_words():
     assert pipeline._probe_text([long_say]) == "Thank you to our sponsors for making"
     assert pipeline._probe_text(["x" * 100]) == "x" * pipeline.PROBE_MAX_CHARS
     assert pipeline._probe_text([]) == ""
+
+
+@pytest.mark.asyncio
+async def test_after_a_healthy_socket_the_pauses_start_short_again(eleven, monkeypatch):
+    """Sockets that die early make the pauses grow (0.1, 0.2, 0.4 s here). A socket that then stays
+    up (the plugin retires it when idle) resets them: the next early death waits 0.1 s again."""
+    server, chain = eleven
+    server.close_at_once, server.account_status = True, 503
+    server.keep_open = {5}
+    monkeypatch.setattr(el_tts, "_DIALOGUE_IDLE_RETIRE", 0.3)
+    monkeypatch.setattr(pipeline, "PREWARM_HEALTHY_S", 0.2)
+    monkeypatch.setattr(pipeline, "PREWARM_FIRST_DELAY_S", 0.1)
+    monkeypatch.setattr(pipeline, "PREWARM_MAX_DELAY_S", 0.4)
+    voices, voice, backup, events = chain()
+    voices.prewarm()
+    for _ in range(300):
+        if len(server.connect_times) >= 7:
+            break
+        await asyncio.sleep(0.02)
+    t = server.connect_times
+    assert len(t) >= 7, t
+    assert t[3] - t[2] >= 0.4  # grown to the cap before the healthy socket
+    assert t[5] - t[4] >= 0.3  # the fifth stayed up until it was retired: healthy
+    assert t[6] - t[5] < 0.3, t  # then reset: 0.1 s (without the reset: 0.4 s)
+
+
+@pytest.mark.asyncio
+async def test_one_account_check_per_voice_at_a_time(eleven):
+    server, chain = eleven
+    server.account_delay = 0.5
+    voices, voice, backup, events = chain()
+    for _ in range(2):  # ElevenLabs reported down twice while its first check is still out
+        voices.emit("tts_availability_changed", AvailabilityChangedEvent(tts=voice, available=False))
+        await asyncio.sleep(0.05)
+    await settle(voices)
+    assert server.account_checks == 1
+
+
+@pytest.mark.asyncio
+async def test_no_comeback_is_announced_while_the_voices_close(eleven, monkeypatch):
+    """A session restart closes the voices. A probe that succeeds while aclose() waits for
+    ElevenLabs' account check used to be announced: 'working again' from voices being thrown away."""
+    server, chain = eleven
+    voices, voice, backup, events = chain()
+
+    async def check_ended_by_the_close():
+        try:
+            await asyncio.sleep(30)
+        finally:  # the probe succeeds at this very moment (LiveKit's _recover_tts_task)
+            voices._status[0].available = True
+            voices.emit("tts_availability_changed", AvailabilityChangedEvent(tts=voice, available=True))
+        return ""
+
+    monkeypatch.setattr(voice, "check_account", check_ended_by_the_close)
+    voices._status[0].available = False
+    voices.emit("tts_availability_changed", AvailabilityChangedEvent(tts=voice, available=False))
+    await asyncio.sleep(0.05)
+    assert 0 in voices._checks
+    await TtsBundle(tts=voices, primary="elevenlabs", elevenlabs_tts=voice).aclose()
+    await asyncio.sleep(0.05)
+    assert events == [("failed", "eleven_v4_turbo")]
+    assert voices._status[0].available is False
+
+
+@pytest.mark.asyncio
+async def test_a_probe_that_succeeds_as_livekit_closes_the_voices_is_not_announced(eleven):
+    server, chain = eleven
+    voices, voice, backup, events = chain()
+
+    async def probe_answered_as_the_voices_close():
+        try:
+            await asyncio.sleep(30)
+        finally:  # LiveKit's aclose() cancels the probe; it succeeded at that very moment
+            voices._status[0].available = True
+            voices.emit("tts_availability_changed", AvailabilityChangedEvent(tts=voice, available=True))
+
+    voices._status[0].available = False
+    voices._status[0].recovering_stream_task = asyncio.ensure_future(probe_answered_as_the_voices_close())
+    await asyncio.sleep(0.01)
+    await TtsBundle(tts=voices, primary="elevenlabs", elevenlabs_tts=voice).aclose()
+    assert events == [] and voices._status[0].available is False
+
+
+@pytest.mark.asyncio
+async def test_a_voice_held_back_when_the_voices_close_stays_out(eleven):
+    server, chain = eleven
+    voices, voice, backup, events = chain()
+    voices._status[0].available = False
+    with voices.line():  # a line is being spoken...
+        voices._status[0].available = True  # ...when ElevenLabs' probe succeeds: held until the line ends
+        voices.emit("tts_availability_changed", AvailabilityChangedEvent(tts=voice, available=True))
+        assert voices._held == {0} and voices._status[0].available is False
+        await TtsBundle(tts=voices, primary="elevenlabs", elevenlabs_tts=voice).aclose()  # a session restart
+        assert not voices._held  # a closed chain holds nothing back
+    assert events == [] and voices._status[0].available is False  # and the line's end brings nothing back

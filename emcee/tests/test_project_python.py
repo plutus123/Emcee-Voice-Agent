@@ -86,9 +86,95 @@ def test_run_show_stops_with_the_install_command_when_packages_are_missing(proje
                          timeout=60, env={k: v for k, v in os.environ.items() if k != "EMCEE_REEXEC"})
     assert out.returncode == 1 and time.monotonic() - started < 30  # no restart loop
     lines = out.stderr.strip().splitlines()
-    assert len(lines) == 1 and "packages are missing (python-dotenv, livekit-agents, livekit-api, aiohttp)" in lines[0]
-    assert ".venv/bin/python -m pip install -r requirements.txt" in lines[0]
+    assert len(lines) == 1 and "packages are missing (python-dotenv, PyYAML, livekit-agents, livekit-api, aiohttp, " \
+        "livekit-plugins-openai, livekit-plugins-silero, livekit-plugins-elevenlabs, " \
+        "livekit-plugins-noise-cancellation)" in lines[0]
+    # --clear: the same command also repairs a .venv whose Python link points at a removed Python
+    assert "-m venv --clear .venv && .venv/bin/python -m pip install -r requirements.txt -c constraints.txt" in lines[0]
 
+
+def test_every_package_in_requirements_is_checked():
+    import run_show
+
+    wanted = {re.split(r"[\[=<>~ ]", line.strip(), maxsplit=1)[0].lower()
+              for line in (ROOT / "requirements.txt").read_text(encoding="utf-8").splitlines()
+              if line.strip() and not line.lstrip().startswith("#")}
+    checked = {name.lower() for name in run_show.PACKAGES}
+    assert wanted <= checked
+    assert {"livekit-plugins-openai", "livekit-plugins-silero"} <= checked  # from livekit-agents[openai,silero]
+
+
+def no_cloud_tools(tmp_path: Path) -> dict[str, str]:
+    """An environment whose PATH has only fake lk and vercel (they record any call): nothing an
+    import test does can reach LiveKit Cloud or Vercel."""
+    fake = tmp_path / "fake-bin"
+    fake.mkdir(exist_ok=True)
+    for name in ("lk", "vercel"):
+        (fake / name).write_text(f'#!/bin/sh\necho "{name} $*" >> "{tmp_path}/cloud-calls.log"\nexit 1\n')
+        (fake / name).chmod(0o755)
+    clean = {k: v for k, v in os.environ.items() if k not in ("EMCEE_REEXEC", "VIRTUAL_ENV", "PATH")}
+    return {**clean, "PATH": f"{fake}:/usr/bin:/bin"}
+
+
+@pytest.mark.parametrize("folder", ["", "scripts"])
+@pytest.mark.parametrize("how", ["importlib", "runpy"])
+def test_importing_an_entry_script_never_switches_python(project, tmp_path, folder, how):
+    """Tests, a REPL or `python3 -c "import run_show"` import entry scripts. Switching then replaced
+    the importer with the script, run with the importer's arguments: a bare `pytest` from another
+    Python (`uvx pytest`) ran deploy_cloud.py with no flags, which deployed everything."""
+    script = tool(project / folder)
+    load = {"importlib": "import importlib.util as u; s = u.spec_from_file_location('tool', sys.argv[1]); "
+                         "s.loader.exec_module(u.module_from_spec(s))",
+            "runpy": "import runpy; runpy.run_path(sys.argv[1])"}[how]
+    out = subprocess.run([sys.executable, "-c", f"import sys; {load}; print('import returned')", str(script)],
+                         capture_output=True, text=True, timeout=60, env=no_cloud_tools(tmp_path), cwd=project)
+    assert out.returncode == 0, out.stderr
+    assert Path(out.stdout.splitlines()[0]).resolve() == Path(sys.prefix).resolve()  # still the caller's Python
+    assert out.stdout.splitlines()[-1] == "import returned"
+    assert not (tmp_path / "cloud-calls.log").exists()
+
+
+def test_importing_deploy_cloud_from_another_python_deploys_nothing(project, tmp_path):
+    shutil.copytree(ROOT / "scripts", project / "scripts", dirs_exist_ok=True,
+                    ignore=shutil.ignore_patterns("__pycache__"))
+    code = ("import importlib.util as u; s = u.spec_from_file_location('deploy_cloud', 'scripts/deploy_cloud.py'); "
+            "m = u.module_from_spec(s); s.loader.exec_module(m); print('imported', m.CLOUD_AGENT_NAME)")
+    # the importer finds the packages this test run has (also when pytest runs on another Python)
+    env = {**no_cloud_tools(tmp_path), "PYTHONPATH": os.pathsep.join(p for p in sys.path if p)}
+    out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=60, env=env, cwd=project)
+    assert out.returncode == 0 and out.stdout.strip() == "imported emcee-cloud", out.stdout + out.stderr
+    assert not (tmp_path / "cloud-calls.log").exists()
+
+
+def test_running_as_a_script_still_switches_with_its_arguments(project, tmp_path):
+    script = project / "args.py"
+    script.write_text("from __future__ import annotations\n\n" + guard("run_show.py")
+                      + "\nimport sys\nprint(sys.prefix, *sys.argv[1:])\n", encoding="utf-8")
+    out = subprocess.run([sys.executable, str(script), "--fresh", "--open"], capture_output=True, text=True,
+                         timeout=60, env=no_cloud_tools(tmp_path), cwd=project)
+    prefix, *args = out.stdout.split()
+    assert Path(prefix).resolve() == (project / ".venv").resolve() and args == ["--fresh", "--open"]
+
+
+def test_a_pythonhome_for_another_python_is_not_passed_on(project, tmp_path):
+    """-E: this Python starts despite PYTHONHOME (as one whose own home it is would); the .venv's
+    Python, started by the guard, must too."""
+    out = subprocess.run([sys.executable, "-E", str(tool(project))], capture_output=True, text=True, timeout=60,
+                         env={**no_cloud_tools(tmp_path), "PYTHONHOME": str(tmp_path)}, cwd=project)
+    assert out.returncode == 0, out.stderr
+    assert Path(out.stdout.strip()).resolve() == (project / ".venv").resolve()
+
+
+def test_a_venv_python_that_cannot_start_gives_the_set_up_command(tmp_path):
+    broken = tmp_path / "broken"
+    (broken / "cohost").mkdir(parents=True)
+    (broken / ".venv" / "bin").mkdir(parents=True)
+    (broken / ".venv" / "bin" / "python").write_text("not a program\n")  # exists, but can't be executed
+    out = subprocess.run([sys.executable, str(tool(broken))], capture_output=True, text=True, timeout=60,
+                         env=no_cloud_tools(tmp_path), cwd=broken)
+    lines = out.stderr.strip().splitlines()
+    assert out.returncode == 1 and len(lines) == 1, out.stderr
+    assert "The project's Python can't start" in lines[0] and "-m venv --clear .venv" in lines[0]
 
 def test_a_process_that_keeps_exiting_at_start_is_not_restarted_forever(monkeypatch):
     import run_show

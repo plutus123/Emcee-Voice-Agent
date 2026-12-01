@@ -67,6 +67,8 @@ body {
 .dialog h2 { margin: 0 0 8px; font-size: 18px; }
 .dialog p { margin: 0 0 16px; opacity: 0.8; }
 .dialog .row { display: flex; gap: 10px; justify-content: flex-end; flex-wrap: wrap; }
+/* the answer Enter gives is visible from the first moment (also when the dialog opened without a key press) */
+.dialog button:focus { outline: 2px solid var(--violet); outline-offset: 2px; }
 
 /* ---------- layout ---------- */
 .layout {

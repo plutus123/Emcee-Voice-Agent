@@ -36,10 +36,22 @@ It runs two ways, with the same code:
 
 ```bash
 cd ~/Desktop/Voice_Agent/emcee
-python3.12 -m venv .venv && source .venv/bin/activate
-pip install -r requirements-dev.txt
-cp .env.example .env.local        # then fill in your keys (already done on this laptop)
-python3 scripts/check_setup.py   # pre-flight: keys, LiveKit Cloud, OpenAI, ElevenLabs key + characters left, local models
+python3.12 -m venv .venv
+.venv/bin/python -m pip install -r requirements-dev.txt -c constraints.txt
+[ -e .env.local ] || cp .env.example .env.local
+python3 scripts/check_setup.py
+```
+
+The fourth line copies the key template only if there is no `.env.local` yet (this laptop already has one with its keys); fill in your keys there. The last line is the pre-flight: keys, LiveKit Cloud, OpenAI, the ElevenLabs key and its characters left, the local models. It is safe to paste the block again on a laptop that is already set up.
+
+Run the tests (the npm line installs the exact versions in `package-lock.json` first):
+
+```bash
+.venv/bin/python -m pytest
+```
+
+```bash
+npm ci && npm test
 ```
 
 Run the show: agent worker + stage server, auto-restart on crash, keeps the Mac awake. Use `--fresh` when the show begins, so rehearsal memory and show notes are archived rather than carried into the live show:
@@ -110,16 +122,31 @@ Latency, measured against the hosted agent from a laptop in India (with the Elev
                                                                                   (Deepgram STT, gpt-4o-mini, ElevenLabs voice)
 ```
 
+* **First-time setup** (once per laptop; this one is set up). Install the LiveKit CLI and the Vercel CLI, sign in to Vercel, then deploy both:
+
+  ```bash
+  brew install livekit-cli
+  ```
+
+  ```bash
+  npm i -g vercel && vercel login
+  ```
+
+  ```bash
+  python3 scripts/deploy_cloud.py --all
+  ```
+
+  The first `--all` creates the LiveKit Cloud agent (writing `livekit.toml`), the Vercel project (linked in `.vercel/`) and the access keys in `.env.local`. All three are git-ignored, so **deploying from another checkout** needs `.vercel/` and `livekit.toml` copied along with `.env.local`. Without them the script stops instead of creating a second agent or site beside the live ones, and says how to link the existing ones (`lk agent config --id <agent>`, or `--project <name>`). The `lk` CLI uses the LiveKit keys in `.env.local`; it needs no login.
 * **Why two services.** Vercel serves the pages and mints short-lived LiveKit tokens; it can't host the voice agent, which needs a long-running process holding live audio. That runs on LiveKit Cloud, in **us-east**, near the model providers (OpenAI, Deepgram, ElevenLabs, Cartesia). A reply makes three requests to those services, so putting the agent next to them saves more time than the trip to and from the venue costs.
 * **Who can open the pages.** Anyone with the address, while `EMCEE_OPEN_ACCESS=1`: see [Who can open Emcee](#who-can-open-emcee). `python3 scripts/deploy_cloud.py --links` prints the console and stage addresses.
 * **Starting the show.** Connect the console a few minutes before doors open, then press **New show**: Emcee forgets the rehearsal (conversation, mode, *now on stage*) and keeps the running order. This is the hosted equivalent of `run_show.py --fresh`.
 * **Redeploy after changes, before the show.**
   * Lineup change: `python3 scripts/deploy_cloud.py --web` (about 30 seconds), then press **Reload show notes** in the console. Emcee takes the new running order right away. From then on the console also sends it to every Emcee that joins (a new session, a restart), because the agent's own `event.yaml` is the copy from its last `--agent` deploy.
   * Persona, voice, facts, `cohost/` code, `EMCEE_*` tuning or `ELEVEN_API_KEY` in `.env.local`: run `python3 scripts/deploy_cloud.py --agent` (about 3 minutes). The deploy lists the tuning it sends and the names of the agent's secrets; laptop-only settings (paths, ports, access keys) stay on the laptop.
-  * With no flag it does both.
-  * Changing `EMCEE_MIC_IDENTITY`: deploy both (no flag), because the console and the agent must agree on it.
+  * `--all` does both. With no flag the script only prints its help: it never deploys by accident.
+  * Changing `EMCEE_MIC_IDENTITY`: deploy both (`--all`), because the console and the agent must agree on it.
   * **Don't redeploy the agent during the show.** A running session keeps the old version for up to an hour. After that it is replaced, and Emcee comes back with its memory after a gap of 10–30 s. For changes mid-show, use *Now on stage / Up next* and the cues.
-* **New keys** (they matter only while the pages are locked). `python3 scripts/deploy_cloud.py --rotate-keys` makes new keys and redeploys the pages. New tokens then need the new links. Pages that are already connected stay connected until they reload, and tokens handed out earlier are valid for up to 2 hours. Older deployments, which still hold the old keys, are only reachable behind your Vercel login.
+* **New keys** (they matter only while the pages are locked). `python3 scripts/deploy_cloud.py --rotate-keys` makes new keys and redeploys the pages. New tokens then need the new links. Pages that are already connected stay connected until they reload, and tokens handed out earlier are valid for up to 10 minutes. Older deployments, which still hold the old keys, are only reachable behind your Vercel login.
 * **When the show is over.** Emcee leaves by itself 15 minutes after the last operator console disconnects (`EMCEE_IDLE_EXIT_MIN`), so a stage display left on overnight doesn't keep a cloud session running. Connecting the console brings Emcee back. It returns with its memory if that is less than 45 minutes old and the room stayed open: a connected stage display keeps it open. With nothing connected, LiveKit closes the room after 3 minutes, and the memory kept in it goes too.
 * **Transcript.** A hosted Emcee's own log disappears with its session, so press **Save transcript** in the console after the show. You get every host line with Emcee's decision, and every Emcee line with its reply time.
 * **Agent logs and status.** From `~/Desktop/Voice_Agent/emcee`, with the keys loaded (the parentheses keep them out of the Terminal afterwards; Ctrl+C stops the logs):
@@ -139,15 +166,23 @@ Latency, measured against the hosted agent from a laptop in India (with the Elev
 
 ## Who can open Emcee
 
-The hosted pages are **open**: `EMCEE_OPEN_ACCESS=1` is in `.env.local`, and `python3 scripts/deploy_cloud.py --web` sends it to Vercel. The console and the stage display open without a key.
+The hosted pages are **open**: `EMCEE_OPEN_ACCESS=1` is in `.env.local`, and `python3 scripts/deploy_cloud.py --web` sends it to Vercel. The console and the stage display open without a key. So share the address only inside your organization. It is kept in `.env.local` (`EMCEE_WEB_URL`), not in the code.
 
-* **What that allows.** Anyone with the address can connect a console, steer Emcee, and use up the project's LiveKit, OpenAI and ElevenLabs credit. A stage display stays watch-only. So share the address only inside your organization. It is kept in `.env.local` (`EMCEE_WEB_URL`), not in the code.
-* **Two consoles.** Every console connects as the show's mic bridge, so a second one would push the first out, mixer input included. Before it connects, it asks *Another console is running this show. Take it over?*, and only a click on **Yes** takes over; Enter and Esc mean no. A console that drops out and comes back takes its own place back without asking.
+* **While the pages are open, anyone with the address can:**
+  * listen in unseen: the host's mic, Emcee's voice and the captions;
+  * read Emcee's show memory, which is kept in the LiveKit room: recent lines and the show notes;
+  * take the console over on purpose (the takeover question below only prevents accidents), or steer Emcee from a second operator page;
+  * use up the free ElevenLabs, LiveKit and model allowances before the show.
+
+  A stage display itself stays watch-only. Open pages only run the show room (`EMCEE_ROOM`): a page that asks for another room is refused, so nobody can start more cloud Emcees. A show run from this laptop (`run_show.py`) in that same room is exposed the same way while the hosted pages are open.
+* **After a show,** press **Save transcript**, then **New show** (Emcee forgets the conversation and show notes kept in the room), then close every page.
+* **Two consoles.** Every console connects as the show's mic bridge, so a second one would push the first out, mixer input included. Before it connects, it asks *Another console is running this show. Take it over?*, and only a click on **Yes** takes over; Enter and Esc mean no. A console that drops out, or is reloaded in the same tab, takes its own place back without asking. This is not a lock: two consoles that click **Connect** within about a second both get in, and the later one keeps the seat.
 * **To lock the pages again,** delete the `EMCEE_OPEN_ACCESS=1` line from `.env.local` (or set it to `0`) and run `python3 scripts/deploy_cloud.py --web`. The access keys are still in `.env.local` and on Vercel, so nothing else is needed. The pages then open only from their private links, which `python3 scripts/deploy_cloud.py --links` prints with their keys (run it on a screen that isn't mirrored to the projector):
   * **Operator console** (show laptop, keep it private) with `EMCEE_OPERATOR_KEY`.
   * **Stage display** (big screen, watch-only) with `EMCEE_ACCESS_KEY`.
 
   The key is in the `#key=…` part of the link, which never reaches the server. Open each link once per browser: it remembers its key and removes it from the address bar. A stage key can never open the console or summon Emcee. Without a key, a locked page says it needs one, or *Forbidden*.
+* **Locking stops only new connections.** Pages that are already connected stay connected. To cut someone off now, remove them in the LiveKit dashboard (the room's participants), or from `~/Desktop/Voice_Agent/emcee` with `(set -a; . ./.env.local; set +a; lk room participants remove --room shineon-stage <their identity>)`. A token someone kept works until it expires, at most 10 minutes after it was handed out.
 
 ## Audio wiring (important)
 
@@ -162,7 +197,7 @@ The hosted pages are **open**: `EMCEE_OPEN_ACCESS=1` is in `.env.local`, and `py
 | Control | What it does |
 |---|---|
 | **Addressed / Always / Manual** | When Emcee talks on its own: when named or followed up (default) · after every host line (rehearsals, a dialogue bit) · never, only on your cue. |
-| **Respond now** (`R`) | Emcee answers the host's last line right now. Use it if it missed its name. |
+| **Respond now** (`R`) | Emcee answers the host's last line right now. Use it if it missed its name. Pressed while the host is still talking, or while their last words are still being transcribed, it waits for that line (usually under a second, at most about 2 s) and answers it. |
 | **Stop talking** (`Esc`) | Cuts Emcee off immediately. |
 | **Say exactly / Say in own words** | Type a line for Emcee to read verbatim, or to say in its own style. |
 | **Quick cues** | One tap: introduce yourself, welcome, hype next act, applause, thank performer, intermission, back from break, closing. |
@@ -176,7 +211,7 @@ The hosted pages are **open**: `EMCEE_OPEN_ACCESS=1` is in `.env.local`, and `py
 
 ## Make it yours
 
-* **`event.yaml`**: event name, host name, Emcee's personality and voice, the running order, sponsors, facts Emcee may use, house rules. Put the real lineup here; the placeholder acts are only examples. For the hosted version, run `python3 scripts/deploy_cloud.py` afterwards so the agent and the pages both pick up the change.
+* **`event.yaml`**: event name, host name, Emcee's personality and voice, the running order, sponsors, facts Emcee may use, house rules. Put the real lineup here; the placeholder acts are only examples. For the hosted version, run `python3 scripts/deploy_cloud.py --all` afterwards so the agent and the pages both pick up the change.
 * **`.env.local`**: keys plus optional tuning (`EMCEE_*`, all listed in `.env.example`).
 
 ## Models, latency and fallbacks
@@ -204,7 +239,7 @@ Why these defaults:
 * `/stage?audio=1` plays Emcee's voice on the display machine instead of the console.
 * `?host=1` also captions the host.
 * `?lowerthird=0` hides *Now on stage*.
-* `?room=<name>` joins another room (on this laptop, on open hosted pages, or with the operator key; a stage key always shows the show room).
+* `?room=<name>` joins another room (on this laptop, or with the operator key; otherwise the hosted pages always show the show room).
 * Double-click or press **F** for full screen.
 
 **From another computer on the venue network** (for example, a PC driving the projector):
@@ -221,10 +256,11 @@ Other machines can only get a *stage display*: they can watch and listen, but th
 |---|---|
 | Console says *Emcee offline* | Hosted: the first start of the day takes up to 20 s; then, from `~/Desktop/Voice_Agent/emcee`, check `(set -a; . ./.env.local; set +a; lk agent status; lk agent logs)` (see Cloud deployment). On the laptop: is `agent.py` (or `run_show.py`) running? Click **Summon Emcee**, and check the agent terminal for errors. |
 | Page says *Forbidden*, or asks for a key | The pages are locked (`EMCEE_OPEN_ACCESS` isn't `1` on Vercel). Open the page from its private link once: in Terminal, `cd ~/Desktop/Voice_Agent/emcee`, then `python3 scripts/deploy_cloud.py --links`. The stage key can't open the console. To open the pages instead, see [Who can open Emcee](#who-can-open-emcee). |
-| Console asks *Another console is running this show. Take it over?* | Another browser or tab is connected as this room's console. **No** leaves it running. **Yes** disconnects it, mixer input included. |
+| Console asks *Another console is running this show. Take it over?* | Another browser or tab is connected as this room's console. **No** leaves it running. **Yes** disconnects it, mixer input included. If it is this laptop's own console that just crashed or lost its connection, LiveKit drops that old connection within about 20 s: choose **Yes**, or wait and click **Connect** again. |
+| Console says *Access denied: open pages only run the show room* | The address has `?room=` for another room. Open pages only run the show room: remove `?room=…`, or lock the pages and use the operator console's private link. |
 | `run_show.py` says *Emcee's Python packages are missing* | Run the command it prints, once: it sets up `.venv` and installs `requirements.txt`. Then start `python3 run_show.py` again. |
 | `run_show.py` says a process *is not restarted again* | It exited within seconds of starting, three times: its own lines just above say why (a setting in `.env.local`, or port 8080 already in use). Fix that and start again. |
-| Console says *Voice: eleven_v4_turbo failed; switched to the backup* | Emcee now talks with Cartesia "Blake", from the next sentence. If the ElevenLabs characters ran out or the key was refused, the console says so a moment later (next row). Otherwise it was an outage or the network: after each line Emcee tries ElevenLabs again with a few words, and the console says *is working again* when it's back; it speaks again from the next line, never mid-line. The ElevenLabs error is in `(set -a; . ./.env.local; set +a; lk agent logs)`: `quota_exceeded`, or `detected_unusual_activity` when the free plan refuses requests from cloud servers. |
+| Console says *Voice: eleven_v4_turbo failed; switched to the backup* | Emcee now talks with Cartesia "Blake", from the next sentence. If the ElevenLabs characters ran out or the key was refused, the console says so a moment later (next row). Otherwise it was an outage or the network: after each line Emcee tries ElevenLabs again with a few words, and the console says *is working again* when it's back; it speaks again from the next line (only when every backup voice fails too in the middle of a line can ElevenLabs finish that line). The ElevenLabs error is in the agent log: `cd ~/Desktop/Voice_Agent/emcee && (set -a; . ./.env.local; set +a; lk agent logs)` shows `quota_exceeded`, or `detected_unusual_activity` when the free plan refuses requests from cloud servers. |
 | Console says *Voice: the ElevenLabs characters for this month are used up* or *ElevenLabs rejected the key* | Emcee speaks with Cartesia "Blake" for the rest of the session and stops trying ElevenLabs. Characters: move to a paid ElevenLabs plan. Key: fix `ELEVEN_API_KEY` in `.env.local`, then run `python3 scripts/deploy_cloud.py --agent`. `python3 scripts/check_setup.py` checks both. Once it's fixed, Emcee's next session uses ElevenLabs again. |
 | Emcee never replies | Check, in order: the mode isn't *Manual*; the ears aren't muted; the host level meter moves (wrong input device?). In the transcript panel, lines tagged `listening only` were heard but not addressed. Say the name clearly or press **Respond now**. |
 | Emcee replies too often | Check the transcript panel's reason tags. If it's "named" lines (the host says "MC" a lot while talking *about* someone), remove `MC` / `M.C.` from `cohost.aliases` in `event.yaml`; "your MC" / "the emcee" are already double-checked. If it's follow-ups, lower `EMCEE_FOLLOWUP_WINDOW`. Manual mode is the hard stop. |
@@ -256,5 +292,5 @@ emcee/
     store.py            crash-safe show memory + transcript log
   web/                  console + stage display (vanilla JS, vendored livekit-client 2.25)
   scripts/              simulate_host.py (rehearsal), check_setup.py (pre-flight), deploy_cloud.py
-  tests/                unit tests: pytest (Python), npm test (Vercel API)
+  tests/                tests: .venv/bin/python -m pytest (Python), npm ci && npm test (Vercel API, console)
 ```
